@@ -15,7 +15,7 @@ import {
   LayoutDashboard, Receipt, TrendingUp, Target, Plus, Trash2, Pencil, Check, X,
   Sun, Moon, Circle, CheckCircle2, ArrowUpRight, ArrowDownLeft, ArrowLeftRight,
   Wallet, LogOut, Upload, ChevronLeft, ChevronRight, MoreVertical, Cloud, CloudOff,
-  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus,
+  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2,
 } from "lucide-react";
 
 // ───────────────────────── Supabase ─────────────────────────
@@ -23,6 +23,36 @@ import {
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || "https://rosyujphrgnqbtzezkct.supabase.co";
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJvc3l1anBocmducWJ0emV6a2N0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ5MzMwNDEsImV4cCI6MjExMDUwOTA0MX0.-ZdnqQDN04I97cVLrKUtGyNM_ZhbQ7GL0G2XuJk-cAk";
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+// ───────────────────────── Revive Lab (ventas del negocio) ─────────────────────────
+// La app de Revive Lab vive en OTRO proyecto de Supabase. Para leer sus ventas,
+// el usuario inicia sesión con su cuenta de Revive Lab desde el menú (solo una vez por dispositivo).
+// Esa sesión se guarda aparte para cada cuenta de Finanzas, así nadie más ve las ventas.
+// Las ventas solo se LEEN: no se copian ni se pueden editar desde aquí.
+const REVIVE_URL = "https://pibjdnuumvbfpgdvajhq.supabase.co";
+const REVIVE_KEY = "sb_publishable_ti1Zszw23V48ErJGaVy5xg_lxDcPlqr"; // clave pública (la protege el RLS de Revive Lab)
+const clientesRevive = {};
+const reviveDe = (uid) =>
+  (clientesRevive[uid] ||= createClient(REVIVE_URL, REVIVE_KEY, {
+    auth: { storageKey: "finanzas-revive-" + uid, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
+  }));
+// Dinero que entró de verdad: en un intercambio con parte de pago puede ser menos que el total (o negativo si pagaste tú)
+const normVenta = (v) =>
+  v && v.id && /^\d{4}-\d{2}-\d{2}/.test(v.fecha || "")
+    ? {
+        id: v.id, fecha: v.fecha.slice(0, 10), total: Number(v.total) || 0, costo: Number(v.costo) || 0, ganancia: Number(v.ganancia) || 0,
+        dinero: v.diferencia != null ? Number(v.diferencia) || 0 : (Number(v.total) || 0) - (Number(v.recibido) || 0),
+        intercambio: v.tipo === "intercambio" || (Number(v.recibido) || 0) > 0,
+        cliente: v.cliente || "", medioPago: v.medioPago || "",
+        detalle: (v.items || []).map((i) => ((i.cantidad || 1) > 1 ? i.cantidad + "× " : "") + i.nombre).join(", ") || "Venta",
+      }
+    : null;
+const traducirRevive = (m = "") =>
+  /invalid login credentials/i.test(m) ? "Correo o contraseña de Revive Lab incorrectos."
+  : /invalid totp|invalid code|expired/i.test(m) ? "Código incorrecto o vencido. Escribe el que aparece ahora."
+  : /email not confirmed/i.test(m) ? "Esa cuenta de Revive Lab no tiene el correo confirmado."
+  : /failed to fetch|network/i.test(m) ? "Sin conexión. Revisa internet."
+  : m;
 
 // ───────────────────────── PWA (instalar como app) ─────────────────────────
 // sw.js y manifest.webmanifest van en la carpeta public/ del proyecto.
@@ -190,9 +220,10 @@ const FORMS = {
     ],
   },
 };
-const ETIQUETA = { variable: "Gasto", gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
+const ETIQUETA = { venta: "Venta Revive Lab", variable: "Gasto", gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
 const TITULO_MODAL = { variable: "Nuevo gasto", gasto: "Nuevo gasto fijo", ingreso: "Nuevo ingreso", prestamo: "Nuevo préstamo", meta: "Nueva meta" };
 const TITULO = {
+  venta: (x) => x.detalle,
   variable: (x, ctx) => x.descripcion || ctx.nomCat(x.categoria_id),
   gasto: (x) => x.nombre,
   ingreso: (x) => x.descripcion || "Ingreso",
@@ -200,6 +231,16 @@ const TITULO = {
   meta: (x) => x.nombre,
 };
 const DETALLE = {
+  venta: (v) => [
+    ["Fecha", fechaCL(v.fecha)],
+    ["Total venta", fmt(v.total)],
+    [v.dinero < 0 ? "Dinero que pagaste" : "Dinero recibido", fmt(Math.abs(v.dinero))],
+    ["Costo", fmt(v.costo)],
+    ["Ganancia", fmt(v.ganancia)],
+    ["Medio de pago", v.medioPago || "—"],
+    ["Cliente", v.cliente || "—"],
+    ["Tipo", v.intercambio ? "Con parte de pago" : "Venta"],
+  ],
   variable: (g, ctx) => [
     ["Monto", "−" + fmt(g.monto)],
     ["Fecha", fechaCL(g.fecha)],
@@ -247,7 +288,7 @@ const DETALLE = {
 };
 
 // ───────────────────────── Exportar a Excel (CSV) ─────────────────────────
-function exportarCSV(d) {
+function exportarCSV(d, ventas = []) {
   const cat = Object.fromEntries(d.categorias.map((k) => [k.id, k.nombre]));
   const fijo = Object.fromEntries(d.gastos.map((g) => [g.id, g.nombre]));
   const meta = Object.fromEntries(d.metas.map((m) => [m.id, m.nombre]));
@@ -263,6 +304,7 @@ function exportarCSV(d) {
       const debo = p?.tipo === "debo";
       return [a.fecha, debo ? "Abono que pagué" : "Abono que me pagaron", p?.a_quien || "", "", debo ? -a.monto : a.monto];
     }),
+    ...ventas.map((v) => [v.fecha, "Venta Revive Lab", v.detalle, "Total " + v.total + " · ganancia " + v.ganancia, v.dinero]),
   ].sort((a, b) => a[0].localeCompare(b[0]));
   const esc = (v) => {
     const s = String(v ?? "");
@@ -481,6 +523,9 @@ function Finanzas({ user }) {
   const [modal, setModal] = useState(null); // tipo de FORMS | "importar" | "categorias"
   const [drawer, setDrawer] = useState(false);
   const [instalable, setInstalable] = useState(!!promptInstalar);
+  // Revive Lab: desconectado | codigo (falta 2FA) | ok | error
+  const revive = useMemo(() => reviveDe(user.id), [user.id]);
+  const [rl, setRl] = useState({ estado: "desconectado", ventas: [], email: "", error: "" });
 
   const dark = (perfil?.tema ?? "dark") === "dark";
   const c = tema(dark);
@@ -518,6 +563,25 @@ function Finanzas({ user }) {
 
   useEffect(() => { fetchAll().finally(() => setCargando(false)); }, [fetchAll]);
 
+  const cargarRevive = useCallback(async () => {
+    try {
+      const { data: { session } } = await revive.auth.getSession();
+      if (!session) { setRl({ estado: "desconectado", ventas: [], email: "", error: "" }); return; }
+      const email = session.user.email;
+      const { data: aal } = await revive.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aal?.nextLevel === "aal2" && aal.currentLevel !== "aal2") { setRl({ estado: "codigo", ventas: [], email, error: "" }); return; }
+      const { data, error } = await revive.from("app_data").select("value").eq("user_id", session.user.id).eq("key", "ventas").maybeSingle();
+      if (error) throw error;
+      let arr = [];
+      try { arr = JSON.parse(data?.value || "[]"); } catch { arr = []; }
+      setRl({ estado: "ok", email, error: "", ventas: (Array.isArray(arr) ? arr : []).map(normVenta).filter(Boolean) });
+    } catch (e) {
+      setRl((r) => ({ ...r, estado: "error", error: traducirRevive(e?.message || String(e)) }));
+    }
+  }, [revive]);
+
+  useEffect(() => { cargarRevive(); }, [cargarRevive]);
+
   // ---- Sincronización en vivo (PC <-> celular) ----
   useEffect(() => {
     let t;
@@ -525,7 +589,7 @@ function Finanzas({ user }) {
     const ch = supabase.channel("finanzas-" + user.id);
     TABLAS_RT.forEach((tb) => ch.on("postgres_changes", { event: "*", schema: "public", table: tb }, refetch));
     ch.subscribe();
-    const onVis = () => { if (document.visibilityState === "visible") refetch(); };
+    const onVis = () => { if (document.visibilityState === "visible") { refetch(); cargarRevive(); } };
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("focus", onVis);
     return () => {
@@ -534,7 +598,7 @@ function Finanzas({ user }) {
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("focus", onVis);
     };
-  }, [fetchAll, user.id]);
+  }, [fetchAll, cargarRevive, user.id]);
 
   // ---- Escritura: fn devuelve la consulta de Supabase (o un objeto con error) ----
   const run = async (fn) => {
@@ -571,7 +635,10 @@ function Finanzas({ user }) {
   const variablesMes = d.variables.filter((g) => enMes(g.fecha));
   const gastadoVar = sum(variablesMes.map((g) => g.monto));
   const aportesMes = sum(d.aportes.filter((a) => enMes(a.fecha)).map((a) => a.monto));
-  const ingresosMes = sum(d.ingresos.filter((i) => enMes(i.fecha)).map((i) => i.monto));
+  const ventasMes = rl.ventas.filter((v) => enMes(v.fecha));
+  const reviveMes = sum(ventasMes.map((v) => v.dinero));
+  const gananciaReviveMes = sum(ventasMes.map((v) => v.ganancia));
+  const ingresosMes = sum(d.ingresos.filter((i) => enMes(i.fecha)).map((i) => i.monto)) + reviveMes;
   const disponible = ingresosMes - totalFijos - gastadoVar - aportesMes;
   const porCobrar = sum(d.prestamos.filter((p) => p.tipo !== "debo").map(saldo));
   const deudas = sum(d.prestamos.filter((p) => p.tipo === "debo").map(saldo));
@@ -597,17 +664,18 @@ function Finanzas({ user }) {
       const key = addMes(mes, -k);
       out.push({
         mes: MESES_ABBR[Number(key.slice(5)) - 1],
-        ingresos: sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === key).map((i) => i.monto)),
+        ingresos: sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === key).map((i) => i.monto)) + sum(rl.ventas.filter((v) => v.fecha.slice(0, 7) === key).map((v) => v.dinero)),
         gastos: sum(d.pagos.filter((p) => p.mes === key).map((p) => p.monto)) + sum(d.variables.filter((g) => g.fecha.slice(0, 7) === key).map((g) => g.monto)),
       });
     }
     return out;
-  }, [d.ingresos, d.pagos, d.variables, mes]);
+  }, [d.ingresos, d.pagos, d.variables, rl.ventas, mes]);
 
   const recientes = useMemo(() => {
     const metaN = Object.fromEntries(d.metas.map((m) => [m.id, m.nombre]));
     const prest = Object.fromEntries(d.prestamos.map((p) => [p.id, p]));
     return [
+      ...rl.ventas.map((v) => ({ k: "rl" + v.id, tipo: "venta", id: v.id, fecha: v.fecha, orden: "", titulo: "Revive Lab · " + v.detalle, monto: v.dinero, color: v.dinero < 0 ? "red" : "green" })),
       ...d.ingresos.map((i) => ({ k: "i" + i.id, tipo: "ingreso", id: i.id, fecha: i.fecha, orden: i.created_at, titulo: i.descripcion || "Ingreso", monto: i.monto, color: "green" })),
       ...d.variables.map((g) => ({ k: "v" + g.id, tipo: "variable", id: g.id, fecha: g.fecha, orden: g.created_at, titulo: g.descripcion || catMap[g.categoria_id] || "Gasto", monto: -g.monto, color: "red" })),
       ...d.prestamos.map((p) => ({ k: "p" + p.id, tipo: "prestamo", id: p.id, fecha: p.fecha, orden: p.created_at, titulo: (p.tipo === "debo" ? "Me prestó " : "Préstamo a ") + p.a_quien, monto: p.tipo === "debo" ? p.monto : -p.monto, color: p.devuelto ? "muted" : "amber" })),
@@ -618,7 +686,7 @@ function Finanzas({ user }) {
       }),
       ...d.aportes.map((a) => ({ k: "a" + a.id, tipo: "meta", id: a.meta_id, fecha: a.fecha, orden: a.created_at, titulo: (a.monto > 0 ? "Aporte a " : "Retiro de ") + (metaN[a.meta_id] || "meta"), monto: -a.monto, color: "accent" })),
     ].sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.orden || "").localeCompare(a.orden || "")).slice(0, 10);
-  }, [d, catMap]);
+  }, [d, catMap, rl.ventas]);
 
   // ---- Acciones ----
   const acciones = {
@@ -665,7 +733,13 @@ function Finanzas({ user }) {
     },
     categorias: () => setModal("categorias"),
     importar: () => setModal("importar"),
-    exportar: () => exportarCSV(d),
+    exportar: () => exportarCSV(d, rl.ventas),
+    revive: () => setModal("revive"),
+    desconectarRevive: async () => {
+      if (!window.confirm("¿Desconectar Revive Lab? Las ventas dejan de aparecer aquí (no se borra nada en Revive Lab).")) return;
+      await revive.auth.signOut({ scope: "local" }); // "local": no cierra tu sesión en la app de Revive Lab
+      cargarRevive();
+    },
     instalar: async () => {
       if (!promptInstalar) return;
       promptInstalar.prompt();
@@ -718,7 +792,7 @@ function Finanzas({ user }) {
     }
   };
 
-  const coleccion = { variable: d.variables, gasto: d.gastos, ingreso: d.ingresos, prestamo: d.prestamos, meta: d.metas };
+  const coleccion = { venta: rl.ventas, variable: d.variables, gasto: d.gastos, ingreso: d.ingresos, prestamo: d.prestamos, meta: d.metas };
   const item = sel ? coleccion[sel.tipo]?.find((x) => x.id === sel.id) : null;
   const seleccionar = (tipo, id) => {
     if (!tipo) { setSel(null); return; }
@@ -736,12 +810,12 @@ function Finanzas({ user }) {
     aportesDe: (id) => d.aportes.filter((a) => a.meta_id === id),
   };
   const extras = { categorias: d.categorias, mes };
-  const panelProps = { c, perfil, user, sel, item, ctx, extras, acciones, instalable, onSel: seleccionar, recientes };
+  const panelProps = { c, perfil, user, sel, item, ctx, extras, acciones, instalable, rl, onSel: seleccionar, recientes };
   const tituloTab = NAV.find((n) => n.key === tab)?.label;
   const iniciales = iniDe(perfil?.nombre || user.email);
   const x = {
     mes, mesTxt, ingresosMes, disponible, totalFijos, gastadoVar, aportesMes, pendiente, porCobrar, deudas, ahorro,
-    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend,
+    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, reviveMes, gananciaReviveMes,
   };
 
   return (
@@ -819,7 +893,7 @@ function Finanzas({ user }) {
               onToggle={acciones.togglePago} onSel={seleccionar} sel={sel} onAdd={() => setModal("gasto")} />
           )}
           {tab === "ingresos" && (
-            <IngresosTab c={c} ingresos={d.ingresos} mes={mes} pendientes={recurrentesPend} onRegistrar={acciones.registrarRecurrentes}
+            <IngresosTab c={c} ingresos={d.ingresos} ventas={rl.estado === "ok" ? rl.ventas : null} mes={mes} pendientes={recurrentesPend} onRegistrar={acciones.registrarRecurrentes}
               onSel={seleccionar} sel={sel} onAdd={() => setModal("ingreso")} />
           )}
           {tab === "prestamos" && (
@@ -856,6 +930,11 @@ function Finanzas({ user }) {
       {modal === "categorias" && (
         <Modal c={c} titulo="Categorías y presupuestos" onClose={() => setModal(null)}>
           <CategoriasModal c={c} categorias={d.categorias} acciones={acciones} />
+        </Modal>
+      )}
+      {modal === "revive" && (
+        <Modal c={c} titulo="Conectar Revive Lab" onClose={() => setModal(null)}>
+          <ConectarRevive c={c} revive={revive} rl={rl} onListo={async () => { await cargarRevive(); setModal(null); }} />
         </Modal>
       )}
       {modal === "importar" && (
@@ -1063,7 +1142,7 @@ function Historial({ c, titulo, filas, signo, onBorrar }) {
 }
 
 // ───────────────────────── Panel derecho (perfil + detalle) ─────────────────────────
-function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, onSel, onClose, recientes }) {
+function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, rl, onSel, onClose, recientes }) {
   const [menu, setMenu] = useState(false);
   const [editNombre, setEditNombre] = useState(false);
   const [nombre, setNombre] = useState(perfil?.nombre || "");
@@ -1089,6 +1168,9 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
     { icon: dark ? Sun : Moon, t: dark ? "Tema claro" : "Tema oscuro", f: acciones.toggleTema },
     { icon: Tags, t: "Categorías y presupuestos", f: acciones.categorias },
     { icon: Download, t: "Exportar a Excel (CSV)", f: acciones.exportar },
+    rl.estado === "ok"
+      ? { icon: Store, t: "Desconectar Revive Lab", f: acciones.desconectarRevive }
+      : { icon: Link2, t: rl.estado === "codigo" ? "Revive Lab: falta el código" : "Conectar Revive Lab", f: acciones.revive },
     instalable && { icon: Smartphone, t: "Instalar app", f: acciones.instalar },
     { icon: Upload, t: "Importar datos anteriores", f: acciones.importar },
     { icon: LogOut, t: "Cerrar sesión", f: acciones.salir, rojo: true },
@@ -1141,7 +1223,7 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
               <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, wordBreak: "break-word" }}>{TITULO[sel.tipo](item, ctx)}</div>
             </div>
             <div style={{ display: "flex" }}>
-              <button className="icon-btn" onClick={() => setEditando(!editando)} aria-label="Editar"><Pencil size={15} /></button>
+              {sel.tipo !== "venta" && <button className="icon-btn" onClick={() => setEditando(!editando)} aria-label="Editar"><Pencil size={15} /></button>}
               <button className="icon-btn" onClick={() => onSel(null)} aria-label="Cerrar detalle"><X size={15} /></button>
             </div>
           </div>
@@ -1196,7 +1278,9 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
                     )}
                   </form>
                 )}
-                <button className="btn danger" onClick={borrar}><Trash2 size={14} /> Eliminar</button>
+                {sel.tipo === "venta"
+                  ? <div className="sub" style={{ lineHeight: 1.5 }}>Viene de Revive Lab. Para cambiarla o borrarla, hazlo en la app de Revive Lab y aquí se actualiza sola.</div>
+                  : <button className="btn danger" onClick={borrar}><Trash2 size={14} /> Eliminar</button>}
               </div>
 
               {sel.tipo === "prestamo" && (
@@ -1357,7 +1441,8 @@ function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias }
           {fmt(Math.abs(x.disponible))}
         </div>
         <div style={{ fontSize: 14, color: c.muted, lineHeight: 1.5 }}>
-          Entraron <b style={{ color: c.green, fontWeight: 600 }}>{fmt(x.ingresosMes)}</b>; {partes.slice(0, -1).join(", ")}{partes.length > 1 ? " y " : ""}{partes[partes.length - 1]}.
+          Entraron <b style={{ color: c.green, fontWeight: 600 }}>{fmt(x.ingresosMes)}</b>
+          {x.reviveMes ? <> (de Revive Lab {fmt(x.reviveMes)}, con {fmt(x.gananciaReviveMes)} de ganancia)</> : null}; {partes.slice(0, -1).join(", ")}{partes.length > 1 ? " y " : ""}{partes[partes.length - 1]}.
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 18 }}>
           <button className="btn" onClick={() => setModal("variable")}><Plus size={15} /> Gasto</button>
@@ -1600,18 +1685,31 @@ function GastosTab({ c, gastos, pagosMes, mes, pagado, pendiente, totalFijos, at
   );
 }
 
-function IngresosTab({ c, ingresos, mes, pendientes, onRegistrar, onSel, sel, onAdd }) {
+function IngresosTab({ c, ingresos, ventas, mes, pendientes, onRegistrar, onSel, sel, onAdd }) {
   const [todos, setTodos] = useState(false);
   const [q, setQ] = useState("");
   const nq = norm(q);
-  const base = nq || todos ? ingresos : ingresos.filter((i) => i.fecha.slice(0, 7) === mes);
-  const lista = base.filter((i) => !nq || norm(i.descripcion || "ingreso").includes(nq));
-  const total = sum(lista.map((i) => i.monto));
+  const delMes = (f) => f.slice(0, 7) === mes;
+  // Ingresos propios + ventas de Revive Lab (si está conectado), en una sola lista
+  const filas = [
+    ...ingresos.map((i) => ({ k: "i" + i.id, tipo: "ingreso", id: i.id, fecha: i.fecha, titulo: i.descripcion || "Ingreso", monto: i.monto, recurrente: i.recurrente })),
+    ...(ventas || []).map((v) => ({ k: "v" + v.id, tipo: "venta", id: v.id, fecha: v.fecha, titulo: v.detalle, monto: v.dinero, ganancia: v.ganancia, revive: true })),
+  ].sort((a, b) => b.fecha.localeCompare(a.fecha));
+  const lista = filas
+    .filter((f) => nq || todos || delMes(f.fecha))
+    .filter((f) => !nq || norm(f.titulo + (f.revive ? " revive lab" : "")).includes(nq));
+  const total = sum(lista.map((f) => f.monto));
+  const deRevive = lista.filter((f) => f.revive);
   const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
+  const etiquetaTotal = nq ? "Total encontrado" : todos ? "Total histórico" : "Total del mes";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Cifras c={c} items={[{ l: nq ? "Total encontrado" : todos ? "Total histórico" : "Total del mes", v: fmt(total), col: c.green }, { l: "Registros", v: String(lista.length) }]} />
+      <Cifras c={c} items={ventas ? [
+        { l: etiquetaTotal, v: fmt(total), col: c.green },
+        { l: "De Revive Lab", v: fmt(sum(deRevive.map((f) => f.monto))) },
+        { l: "Ganancia Revive Lab", v: fmt(sum(deRevive.map((f) => f.ganancia))), col: c.green },
+      ] : [{ l: etiquetaTotal, v: fmt(total), col: c.green }, { l: "Registros", v: String(lista.length) }]} />
 
       {pendientes.length > 0 && (
         <section className="card" style={{ padding: 0, overflow: "hidden" }}>
@@ -1641,25 +1739,95 @@ function IngresosTab({ c, ingresos, mes, pendientes, onRegistrar, onSel, sel, on
         <CabeceraLista c={c} titulo="Ingresos" onAdd={onAdd} extra={
           !nq && <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => setTodos(!todos)}>{todos ? "Solo este mes" : "Ver todos"}</button>
         } />
-        <div className="filtros"><Buscador value={q} onChange={setQ} ph="Buscar ingreso" /></div>
-        {lista.length === 0 ? <Vacio c={c} texto={nq ? "Nada coincide con la búsqueda." : todos ? "Sin ingresos registrados." : "Sin ingresos este mes."} /> : lista.map((i) => (
-          <div key={i.id} className={`row ${sel?.tipo === "ingreso" && sel.id === i.id ? "sel" : ""}`} onClick={() => onSel("ingreso", i.id)}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-              <div style={{ width: 36, height: 36, borderRadius: 10, background: c.greenSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                <ArrowUpRight size={17} color={c.green} />
-              </div>
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 14, fontWeight: 500, display: "flex", alignItems: "center", gap: 6 }}>
-                  {i.descripcion || "Ingreso"} {i.recurrente && <Repeat size={12} color={c.muted} aria-label="Recurrente" />}
+        <div className="filtros"><Buscador value={q} onChange={setQ} ph="Buscar ingreso o venta" /></div>
+        {lista.length === 0 ? <Vacio c={c} texto={nq ? "Nada coincide con la búsqueda." : todos ? "Sin ingresos registrados." : "Sin ingresos este mes."} /> : lista.map((f) => {
+          const neg = f.monto < 0;
+          return (
+            <div key={f.k} className={`row ${sel?.tipo === f.tipo && sel.id === f.id ? "sel" : ""}`} onClick={() => onSel(f.tipo, f.id)}>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                <div style={{ width: 36, height: 36, borderRadius: 10, background: f.revive ? c.accentSoft : c.greenSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  {f.revive ? <Store size={16} color={c.accent} /> : <ArrowUpRight size={17} color={c.green} />}
                 </div>
-                <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(i.fecha)}</div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 500, display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{f.titulo}</span>
+                    {f.recurrente && <Repeat size={12} color={c.muted} aria-label="Recurrente" style={{ flexShrink: 0 }} />}
+                  </div>
+                  <div style={{ fontSize: 12, color: c.muted }}>
+                    {fechaCL(f.fecha)}{f.revive ? ` · Revive Lab · ganancia ${fmt(f.ganancia)}` : ""}
+                  </div>
+                </div>
               </div>
+              <div style={{ fontWeight: 700, color: neg ? c.red : c.green, whiteSpace: "nowrap" }}>{neg ? "−" : "+"}{fmt(Math.abs(f.monto))}</div>
             </div>
-            <div style={{ fontWeight: 700, color: c.green, whiteSpace: "nowrap" }}>+{fmt(i.monto)}</div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
+  );
+}
+
+// Iniciar sesión con la cuenta de Revive Lab (y el código de 2 pasos si la cuenta lo tiene)
+function ConectarRevive({ c, revive, rl, onListo }) {
+  const [paso, setPaso] = useState(rl.estado === "codigo" ? "codigo" : "login");
+  const [email, setEmail] = useState(rl.email || "");
+  const [pass, setPass] = useState("");
+  const [codigo, setCodigo] = useState("");
+  const [error, setError] = useState("");
+  const [cargando, setCargando] = useState(false);
+
+  const necesitaCodigo = async () => {
+    const { data } = await revive.auth.mfa.getAuthenticatorAssuranceLevel();
+    return data?.nextLevel === "aal2" && data.currentLevel !== "aal2";
+  };
+  const entrar = async (e) => {
+    e.preventDefault();
+    setCargando(true); setError("");
+    try {
+      const { error: err } = await revive.auth.signInWithPassword({ email: email.trim(), password: pass });
+      if (err) throw err;
+      if (await necesitaCodigo()) setPaso("codigo");
+      else await onListo();
+    } catch (er) {
+      setError(traducirRevive(er?.message || String(er)));
+    }
+    setCargando(false);
+  };
+  const verificar = async (e) => {
+    e.preventDefault();
+    setCargando(true); setError("");
+    try {
+      const { data, error: err } = await revive.auth.mfa.listFactors();
+      if (err) throw err;
+      const f = (data?.totp || []).find((x) => x.status === "verified");
+      if (!f) throw new Error("La cuenta no tiene verificación en dos pasos activa.");
+      const { error: err2 } = await revive.auth.mfa.challengeAndVerify({ factorId: f.id, code: codigo.trim() });
+      if (err2) throw err2;
+      await onListo();
+    } catch (er) {
+      setError(traducirRevive(er?.message || String(er)));
+    }
+    setCargando(false);
+  };
+
+  return paso === "login" ? (
+    <form onSubmit={entrar} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="sub" style={{ lineHeight: 1.5 }}>
+        Entra con tu cuenta de <b>Revive Lab</b>. Tus ventas van a aparecer como ingresos, solo en tu perfil. Se leen directo de Revive Lab: no se copian ni se pueden editar desde aquí.
+      </div>
+      <label className="lbl">Correo de Revive Lab<input type="email" required autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
+      <label className="lbl">Contraseña de Revive Lab<input type="password" required autoComplete="current-password" value={pass} onChange={(e) => setPass(e.target.value)} /></label>
+      {error && <div style={{ fontSize: 13, padding: "10px 12px", borderRadius: 10, background: c.redSoft, color: c.red }}>{error}</div>}
+      <button className="btn" disabled={cargando}>{cargando ? <Loader2 size={14} className="spin" /> : <Link2 size={14} />} Conectar</button>
+    </form>
+  ) : (
+    <form onSubmit={verificar} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="sub" style={{ lineHeight: 1.5 }}>Tu cuenta de Revive Lab tiene verificación en dos pasos. Escribe el código de 6 dígitos de tu app de códigos.</div>
+      <input inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="123456" value={codigo} onChange={(e) => setCodigo(e.target.value.replace(/\D/g, ""))} autoFocus
+        style={{ fontSize: 22, letterSpacing: ".3em", textAlign: "center" }} />
+      {error && <div style={{ fontSize: 13, padding: "10px 12px", borderRadius: 10, background: c.redSoft, color: c.red }}>{error}</div>}
+      <button className="btn" disabled={cargando || codigo.length !== 6}>{cargando ? <Loader2 size={14} className="spin" /> : <Check size={14} />} Verificar</button>
+    </form>
   );
 }
 
