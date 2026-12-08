@@ -15,7 +15,7 @@ import {
   LayoutDashboard, Receipt, TrendingUp, Target, Plus, Trash2, Pencil, Check, X,
   Sun, Moon, Circle, CheckCircle2, ArrowUpRight, ArrowDownLeft, ArrowLeftRight,
   Wallet, LogOut, Upload, ChevronLeft, ChevronRight, MoreVertical, Cloud, CloudOff,
-  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2,
+  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank,
 } from "lucide-react";
 
 // ───────────────────────── Supabase ─────────────────────────
@@ -53,6 +53,61 @@ const traducirRevive = (m = "") =>
   : /email not confirmed/i.test(m) ? "Esa cuenta de Revive Lab no tiene el correo confirmado."
   : /failed to fetch|network/i.test(m) ? "Sin conexión. Revisa internet."
   : m;
+
+// ───────────────────────── Negocio: reparto de cada venta en fondos ─────────────────────────
+const FONDOS_SUGERIDOS = [
+  { nombre: "Reinversión (stock)", porcentaje: 50, personal: false },
+  { nombre: "Gastos del negocio", porcentaje: 10, personal: false },
+  { nombre: "Deudas", porcentaje: 10, personal: false },
+  { nombre: "Ahorro del negocio", porcentaje: 20, personal: false },
+  { nombre: "Para mí", porcentaje: 10, personal: true },
+];
+// Reparte "base" según el % de cada fondo. Si suman 100, el último absorbe el redondeo para que cuadre al peso.
+const repartir = (base, fondos) => {
+  const totalPct = sum(fondos.map((f) => f.porcentaje));
+  let resto = base;
+  return fondos.map((f, i) => {
+    const m = i === fondos.length - 1 && totalPct === 100 ? resto : Math.round((base * f.porcentaje) / 100);
+    resto -= m;
+    return m;
+  });
+};
+function calcularNegocio({ ventas, fondos, movimientos, base, desde, mes }) {
+  const fs = [...fondos].sort((a, b) => a.orden - b.orden || a.id - b.id);
+  const cuenta = (v) => !desde || v.fecha >= desde;
+  const baseDe = (v) => (base === "ganancia" ? v.ganancia : v.dinero);
+  const asignado = {}, asignadoMes = {}, usado = {}, usadoMes = {};
+  fs.forEach((f) => { asignado[f.id] = 0; asignadoMes[f.id] = 0; usado[f.id] = 0; usadoMes[f.id] = 0; });
+  const repartoVenta = {};
+  const personalPorMes = {};
+  for (const v of ventas.filter(cuenta)) {
+    const r = repartir(baseDe(v), fs);
+    const m = v.fecha.slice(0, 7);
+    repartoVenta[v.id] = fs.map((f, i) => ({ fondo: f, monto: r[i] }));
+    fs.forEach((f, i) => {
+      asignado[f.id] += r[i];
+      if (m === mes) asignadoMes[f.id] += r[i];
+      if (f.personal) personalPorMes[m] = (personalPorMes[m] || 0) + r[i];
+    });
+  }
+  movimientos.forEach((x) => {
+    if (!(x.fondo_id in usado)) return;
+    usado[x.fondo_id] += x.monto;
+    if (x.fecha.slice(0, 7) === mes) usadoMes[x.fondo_id] += x.monto;
+  });
+  const filas = fs.map((f) => ({ ...f, asignado: asignado[f.id], asignadoMes: asignadoMes[f.id], usado: usado[f.id], usadoMes: usadoMes[f.id], saldo: asignado[f.id] - usado[f.id] }));
+  return {
+    fondos: filas,
+    usables: filas.filter((f) => !f.personal),
+    repartoVenta,
+    cuenta,
+    personalDe: (key) => personalPorMes[key] || 0,
+    pctTotal: sum(fs.map((f) => f.porcentaje)),
+    pctPersonal: sum(fs.filter((f) => f.personal).map((f) => f.porcentaje)),
+    saldoDe: (id) => filas.find((f) => f.id === id)?.saldo ?? 0,
+    nombreDe: (id) => filas.find((f) => f.id === id)?.nombre || "—",
+  };
+}
 
 // ───────────────────────── PWA (instalar como app) ─────────────────────────
 // sw.js y manifest.webmanifest van en la carpeta public/ del proyecto.
@@ -178,7 +233,7 @@ const FORMS = {
     tabla: "gastos",
     campos: [
       { k: "monto", l: "Monto", t: "number", req: true },
-      { k: "categoria_id", l: "Categoría", t: "cat" },
+      { k: "categoria_id", l: "Categoría", t: "ref", src: "categorias", vacio: "Sin categoría", ayuda: "Crea categorías en la pestaña Gastos → Categorías." },
       { k: "descripcion", l: "Detalle", t: "text", ph: "Ej. almuerzo, bencina, Uber" },
       { k: "fecha", l: "Fecha", t: "date", def: todayISO },
     ],
@@ -211,6 +266,23 @@ const FORMS = {
       { k: "fecha", l: "Fecha", t: "date", def: todayISO },
     ],
   },
+  negocioMov: {
+    tabla: "negocio_movimientos",
+    campos: [
+      { k: "fondo_id", l: "Sale del fondo", t: "ref", src: "fondosUsables", req: true, def: (x) => x?.fondosUsables?.[0]?.id, ayuda: "Primero arma el reparto en la pestaña Negocio." },
+      { k: "monto", l: "Monto", t: "number", req: true },
+      { k: "descripcion", l: "En qué", t: "text", ph: "Ej. compra de RAM, pago de deuda, pasta térmica" },
+      { k: "fecha", l: "Fecha", t: "date", def: todayISO },
+    ],
+  },
+  negocioMeta: {
+    tabla: "negocio_metas",
+    campos: [
+      { k: "nombre", l: "Nombre", t: "text", req: true, ph: "Ej. Estación de soldadura" },
+      { k: "monto_objetivo", l: "Monto objetivo", t: "number", req: true },
+      { k: "fondo_id", l: "Se llena con el fondo", t: "ref", src: "fondosUsables", vacio: "Ninguno" },
+    ],
+  },
   meta: {
     tabla: "metas",
     campos: [
@@ -220,9 +292,11 @@ const FORMS = {
     ],
   },
 };
-const ETIQUETA = { venta: "Venta Revive Lab", variable: "Gasto", gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
-const TITULO_MODAL = { variable: "Nuevo gasto", gasto: "Nuevo gasto fijo", ingreso: "Nuevo ingreso", prestamo: "Nuevo préstamo", meta: "Nueva meta" };
+const ETIQUETA = { negocioMov: "Uso de fondo", negocioMeta: "Meta del negocio", venta: "Venta Revive Lab", variable: "Gasto", gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
+const TITULO_MODAL = { negocioMov: "Usar plata de un fondo", negocioMeta: "Nueva meta del negocio", variable: "Nuevo gasto", gasto: "Nuevo gasto fijo", ingreso: "Nuevo ingreso", prestamo: "Nuevo préstamo", meta: "Nueva meta" };
 const TITULO = {
+  negocioMov: (x) => x.descripcion || "Uso de fondo",
+  negocioMeta: (x) => x.nombre,
   venta: (x) => x.detalle,
   variable: (x, ctx) => x.descripcion || ctx.nomCat(x.categoria_id),
   gasto: (x) => x.nombre,
@@ -231,7 +305,26 @@ const TITULO = {
   meta: (x) => x.nombre,
 };
 const DETALLE = {
-  venta: (v) => [
+  negocioMov: (m, ctx) => [
+    ["Monto", "−" + fmt(m.monto)],
+    ["Fondo", ctx.neg.nombreDe(m.fondo_id)],
+    ["Fecha", fechaCL(m.fecha)],
+    ["Detalle", m.descripcion || "—"],
+  ],
+  negocioMeta: (m, ctx) => {
+    const juntado = m.fondo_id ? Math.max(0, Math.min(m.monto_objetivo, ctx.neg.saldoDe(m.fondo_id))) : 0;
+    return [
+      ["Objetivo", fmt(m.monto_objetivo)],
+      ["Fondo", m.fondo_id ? ctx.neg.nombreDe(m.fondo_id) : "Ninguno"],
+      ["Juntado", fmt(juntado)],
+      ["Falta", fmt(m.monto_objetivo - juntado)],
+      ["Avance", Math.round((juntado / m.monto_objetivo) * 100) + "%"],
+    ];
+  },
+  venta: (v, ctx) => [
+    ...(ctx.neg.repartoVenta[v.id]
+      ? ctx.neg.repartoVenta[v.id].map((x) => [`${x.fondo.nombre} (${x.fondo.porcentaje}%)`, fmt(x.monto)])
+      : [["Reparto", ctx.neg.fondos.length ? "No se reparte (antes de la fecha de inicio)" : "Sin reparto configurado"]]),
     ["Fecha", fechaCL(v.fecha)],
     ["Total venta", fmt(v.total)],
     [v.dinero < 0 ? "Dinero que pagaste" : "Dinero recibido", fmt(Math.abs(v.dinero))],
@@ -288,7 +381,7 @@ const DETALLE = {
 };
 
 // ───────────────────────── Exportar a Excel (CSV) ─────────────────────────
-function exportarCSV(d, ventas = []) {
+function exportarCSV(d, ventas = [], neg = null) {
   const cat = Object.fromEntries(d.categorias.map((k) => [k.id, k.nombre]));
   const fijo = Object.fromEntries(d.gastos.map((g) => [g.id, g.nombre]));
   const meta = Object.fromEntries(d.metas.map((m) => [m.id, m.nombre]));
@@ -305,6 +398,7 @@ function exportarCSV(d, ventas = []) {
       return [a.fecha, debo ? "Abono que pagué" : "Abono que me pagaron", p?.a_quien || "", "", debo ? -a.monto : a.monto];
     }),
     ...ventas.map((v) => [v.fecha, "Venta Revive Lab", v.detalle, "Total " + v.total + " · ganancia " + v.ganancia, v.dinero]),
+    ...d.negMov.map((m) => [m.fecha, "Negocio: uso de fondo", m.descripcion, neg ? neg.nombreDe(m.fondo_id) : "", -m.monto]),
   ].sort((a, b) => a[0].localeCompare(b[0]));
   const esc = (v) => {
     const s = String(v ?? "");
@@ -508,8 +602,9 @@ const NAV = [
   { key: "prestamos", label: "Préstamos", corto: "Préstamos", icon: ArrowLeftRight },
   { key: "metas", label: "Metas", corto: "Metas", icon: Target },
 ];
-const TABLAS_RT = ["profiles", "gastos_fijos", "pagos", "ingresos", "prestamos", "metas", "gastos", "categorias", "aportes", "abonos"];
-const VACIO = { gastos: [], pagos: [], ingresos: [], prestamos: [], metas: [], variables: [], categorias: [], aportes: [], abonos: [] };
+const NAV_NEGOCIO = { key: "negocio", label: "Revive Lab", corto: "Negocio", icon: Briefcase };
+const TABLAS_RT = ["profiles", "gastos_fijos", "pagos", "ingresos", "prestamos", "metas", "gastos", "categorias", "aportes", "abonos", "negocio_fondos", "negocio_movimientos", "negocio_metas"];
+const VACIO = { gastos: [], pagos: [], ingresos: [], prestamos: [], metas: [], variables: [], categorias: [], aportes: [], abonos: [], fondos: [], negMov: [], negMetas: [] };
 
 function Finanzas({ user }) {
   const [perfil, setPerfil] = useState(null);
@@ -552,12 +647,15 @@ function Finanzas({ user }) {
       q("categorias", "nombre", true),
       q("aportes", "fecha", false),
       q("abonos", "fecha", false),
+      q("negocio_fondos", "orden", true),
+      q("negocio_movimientos", "fecha", false),
+      q("negocio_metas", "created_at", true),
     ]);
     const conError = res.find((r) => r.error);
     if (conError) { setSync("error"); setErrMsg(conError.error.message); return false; }
-    const [p, g, pa, i, pr, m, v, ca, ap, ab] = res.map((r) => r.data);
+    const [p, g, pa, i, pr, m, v, ca, ap, ab, nf, nm, nme] = res.map((r) => r.data);
     setPerfil(p || { id: user.id, nombre: user.email.split("@")[0], tema: "dark" });
-    setD({ gastos: g, pagos: pa, ingresos: i, prestamos: pr, metas: m, variables: v, categorias: ca, aportes: ap, abonos: ab });
+    setD({ gastos: g, pagos: pa, ingresos: i, prestamos: pr, metas: m, variables: v, categorias: ca, aportes: ap, abonos: ab, fondos: nf, negMov: nm, negMetas: nme });
     return true;
   }, [user.id, user.email]);
 
@@ -635,10 +733,13 @@ function Finanzas({ user }) {
   const variablesMes = d.variables.filter((g) => enMes(g.fecha));
   const gastadoVar = sum(variablesMes.map((g) => g.monto));
   const aportesMes = sum(d.aportes.filter((a) => enMes(a.fecha)).map((a) => a.monto));
-  const ventasMes = rl.ventas.filter((v) => enMes(v.fecha));
-  const reviveMes = sum(ventasMes.map((v) => v.dinero));
-  const gananciaReviveMes = sum(ventasMes.map((v) => v.ganancia));
-  const ingresosMes = sum(d.ingresos.filter((i) => enMes(i.fecha)).map((i) => i.monto)) + reviveMes;
+  // Negocio: las ventas se reparten en fondos; a tus finanzas personales solo entra la parte "para ti"
+  const neg = useMemo(() => calcularNegocio({
+    ventas: rl.ventas, fondos: d.fondos, movimientos: d.negMov, mes,
+    base: perfil?.negocio_base || "total", desde: perfil?.negocio_desde || null,
+  }), [rl.ventas, d.fondos, d.negMov, mes, perfil?.negocio_base, perfil?.negocio_desde]);
+  const parteMes = neg.personalDe(mes);
+  const ingresosMes = sum(d.ingresos.filter((i) => enMes(i.fecha)).map((i) => i.monto)) + parteMes;
   const disponible = ingresosMes - totalFijos - gastadoVar - aportesMes;
   const porCobrar = sum(d.prestamos.filter((p) => p.tipo !== "debo").map(saldo));
   const deudas = sum(d.prestamos.filter((p) => p.tipo === "debo").map(saldo));
@@ -664,18 +765,17 @@ function Finanzas({ user }) {
       const key = addMes(mes, -k);
       out.push({
         mes: MESES_ABBR[Number(key.slice(5)) - 1],
-        ingresos: sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === key).map((i) => i.monto)) + sum(rl.ventas.filter((v) => v.fecha.slice(0, 7) === key).map((v) => v.dinero)),
+        ingresos: sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === key).map((i) => i.monto)) + neg.personalDe(key),
         gastos: sum(d.pagos.filter((p) => p.mes === key).map((p) => p.monto)) + sum(d.variables.filter((g) => g.fecha.slice(0, 7) === key).map((g) => g.monto)),
       });
     }
     return out;
-  }, [d.ingresos, d.pagos, d.variables, rl.ventas, mes]);
+  }, [d.ingresos, d.pagos, d.variables, neg, mes]);
 
   const recientes = useMemo(() => {
     const metaN = Object.fromEntries(d.metas.map((m) => [m.id, m.nombre]));
     const prest = Object.fromEntries(d.prestamos.map((p) => [p.id, p]));
     return [
-      ...rl.ventas.map((v) => ({ k: "rl" + v.id, tipo: "venta", id: v.id, fecha: v.fecha, orden: "", titulo: "Revive Lab · " + v.detalle, monto: v.dinero, color: v.dinero < 0 ? "red" : "green" })),
       ...d.ingresos.map((i) => ({ k: "i" + i.id, tipo: "ingreso", id: i.id, fecha: i.fecha, orden: i.created_at, titulo: i.descripcion || "Ingreso", monto: i.monto, color: "green" })),
       ...d.variables.map((g) => ({ k: "v" + g.id, tipo: "variable", id: g.id, fecha: g.fecha, orden: g.created_at, titulo: g.descripcion || catMap[g.categoria_id] || "Gasto", monto: -g.monto, color: "red" })),
       ...d.prestamos.map((p) => ({ k: "p" + p.id, tipo: "prestamo", id: p.id, fecha: p.fecha, orden: p.created_at, titulo: (p.tipo === "debo" ? "Me prestó " : "Préstamo a ") + p.a_quien, monto: p.tipo === "debo" ? p.monto : -p.monto, color: p.devuelto ? "muted" : "amber" })),
@@ -686,7 +786,7 @@ function Finanzas({ user }) {
       }),
       ...d.aportes.map((a) => ({ k: "a" + a.id, tipo: "meta", id: a.meta_id, fecha: a.fecha, orden: a.created_at, titulo: (a.monto > 0 ? "Aporte a " : "Retiro de ") + (metaN[a.meta_id] || "meta"), monto: -a.monto, color: "accent" })),
     ].sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.orden || "").localeCompare(a.orden || "")).slice(0, 10);
-  }, [d, catMap, rl.ventas]);
+  }, [d, catMap]);
 
   // ---- Acciones ----
   const acciones = {
@@ -733,7 +833,23 @@ function Finanzas({ user }) {
     },
     categorias: () => setModal("categorias"),
     importar: () => setModal("importar"),
-    exportar: () => exportarCSV(d, rl.ventas),
+    exportar: () => exportarCSV(d, rl.ventas, neg),
+    repartoSugerido: () => run(() => supabase.from("negocio_fondos").insert(FONDOS_SUGERIDOS.map((f, i) => ({ ...f, orden: i })))),
+    // filas: [{ id?, nombre, porcentaje, personal }] en orden; borrados: ids que ya no están
+    guardarReparto: ({ filas, borrados, base, desde }) => run(async () => {
+      for (const id of borrados) {
+        const { error } = await supabase.from("negocio_fondos").delete().eq("id", id);
+        if (error) return { error };
+      }
+      for (const [i, f] of filas.entries()) {
+        const fila = { nombre: f.nombre, porcentaje: f.porcentaje, personal: f.personal, orden: i };
+        const { error } = f.id
+          ? await supabase.from("negocio_fondos").update(fila).eq("id", f.id)
+          : await supabase.from("negocio_fondos").insert(fila);
+        if (error) return { error };
+      }
+      return supabase.from("profiles").update({ negocio_base: base, negocio_desde: desde || null }).eq("id", user.id);
+    }),
     revive: () => setModal("revive"),
     desconectarRevive: async () => {
       if (!window.confirm("¿Desconectar Revive Lab? Las ventas dejan de aparecer aquí (no se borra nada en Revive Lab).")) return;
@@ -792,7 +908,7 @@ function Finanzas({ user }) {
     }
   };
 
-  const coleccion = { venta: rl.ventas, variable: d.variables, gasto: d.gastos, ingreso: d.ingresos, prestamo: d.prestamos, meta: d.metas };
+  const coleccion = { negocioMov: d.negMov, negocioMeta: d.negMetas, venta: rl.ventas, variable: d.variables, gasto: d.gastos, ingreso: d.ingresos, prestamo: d.prestamos, meta: d.metas };
   const item = sel ? coleccion[sel.tipo]?.find((x) => x.id === sel.id) : null;
   const seleccionar = (tipo, id) => {
     if (!tipo) { setSel(null); return; }
@@ -804,18 +920,19 @@ function Finanzas({ user }) {
 
   const mesTxt = mesLabel(mes).split(" ")[0];
   const ctx = {
-    mes, pagosMes, nomCat, abonado, saldo,
+    mes, pagosMes, nomCat, abonado, saldo, neg,
     mesCorto: MESES_ABBR[Number(mes.slice(5)) - 1],
     abonosDe: (id) => d.abonos.filter((a) => a.prestamo_id === id),
     aportesDe: (id) => d.aportes.filter((a) => a.meta_id === id),
   };
-  const extras = { categorias: d.categorias, mes };
+  const extras = { categorias: d.categorias, fondosUsables: neg.usables, mes };
+  const navItems = rl.estado === "ok" ? [...NAV, NAV_NEGOCIO] : NAV;
   const panelProps = { c, perfil, user, sel, item, ctx, extras, acciones, instalable, rl, onSel: seleccionar, recientes };
-  const tituloTab = NAV.find((n) => n.key === tab)?.label;
+  const tituloTab = navItems.find((n) => n.key === tab)?.label;
   const iniciales = iniDe(perfil?.nombre || user.email);
   const x = {
     mes, mesTxt, ingresosMes, disponible, totalFijos, gastadoVar, aportesMes, pendiente, porCobrar, deudas, ahorro,
-    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, reviveMes, gananciaReviveMes,
+    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, parteMes,
   };
 
   return (
@@ -824,11 +941,11 @@ function Finanzas({ user }) {
 
       {/* ── Barra superior móvil ── */}
       <nav className="topbar" style={{ position: "sticky", top: 0, zIndex: 30, background: c.side, borderBottom: `1px solid ${c.line}`, padding: "calc(6px + env(safe-area-inset-top)) 4px 6px", justifyContent: "space-around" }}>
-        {NAV.map(({ key, corto, icon: Icon }) => {
+        {navItems.map(({ key, corto, icon: Icon }) => {
           const on = tab === key;
           return (
             <button key={key} onClick={() => { setTab(key); window.scrollTo({ top: 0 }); }} aria-current={on ? "page" : undefined}
-              style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: on ? c.accentSoft : "none", border: "none", borderRadius: 10, color: on ? c.accent : c.muted, fontSize: 11, cursor: "pointer", padding: "7px 1px", fontWeight: on ? 600 : 500, minWidth: 0 }}>
+              style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: on ? c.accentSoft : "none", border: "none", borderRadius: 10, color: on ? c.accent : c.muted, fontSize: navItems.length > 6 ? 10 : 11, cursor: "pointer", padding: "7px 1px", fontWeight: on ? 600 : 500, minWidth: 0 }}>
               <Icon size={19} />
               {corto}
             </button>
@@ -841,7 +958,7 @@ function Finanzas({ user }) {
         <aside className="sidebar" style={{ flexDirection: "column", background: c.side, padding: "26px 16px", position: "sticky", top: 0, height: "100vh", borderRight: `1px solid ${c.line}` }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "0 8px 30px" }}><Logo c={c} /></div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            {NAV.map(({ key, label, icon: Icon }) => (
+            {navItems.map(({ key, label, icon: Icon }) => (
               <button key={key} className={`nav ${tab === key ? "on" : ""}`} onClick={() => setTab(key)}>
                 <Icon size={17} /> {label}
                 {key === "fijos" && pendientes.length > 0 && <span className="badge" style={{ background: c.redSoft, color: c.red }}>{pendientes.length}</span>}
@@ -893,12 +1010,20 @@ function Finanzas({ user }) {
               onToggle={acciones.togglePago} onSel={seleccionar} sel={sel} onAdd={() => setModal("gasto")} />
           )}
           {tab === "ingresos" && (
-            <IngresosTab c={c} ingresos={d.ingresos} ventas={rl.estado === "ok" ? rl.ventas : null} mes={mes} pendientes={recurrentesPend} onRegistrar={acciones.registrarRecurrentes}
+            <IngresosTab c={c} ingresos={d.ingresos} parteRevive={rl.estado === "ok" ? { monto: parteMes, pct: neg.pctPersonal } : null} onNegocio={() => setTab("negocio")} mes={mes} pendientes={recurrentesPend} onRegistrar={acciones.registrarRecurrentes}
               onSel={seleccionar} sel={sel} onAdd={() => setModal("ingreso")} />
           )}
           {tab === "prestamos" && (
             <PrestamosTab c={c} prestamos={d.prestamos} abonado={abonado} saldo={saldo} porCobrar={porCobrar} deudas={deudas}
               onToggle={acciones.toggleDevuelto} onSel={seleccionar} sel={sel} onAdd={() => setModal("prestamo")} />
+          )}
+          {tab === "negocio" && (
+            rl.estado === "ok" ? (
+              <NegocioTab c={c} neg={neg} ventas={rl.ventas} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"} desde={perfil?.negocio_desde}
+                onSel={seleccionar} sel={sel} setModal={setModal} acciones={acciones} />
+            ) : (
+              <div className="card sub">Conecta Revive Lab desde el menú ⋮ del perfil para ver esta sección.</div>
+            )
           )}
           {tab === "metas" && (
             <MetasTab c={c} metas={d.metas} onAportar={acciones.aportar} onSel={seleccionar} sel={sel} onAdd={() => setModal("meta")} />
@@ -930,6 +1055,12 @@ function Finanzas({ user }) {
       {modal === "categorias" && (
         <Modal c={c} titulo="Categorías y presupuestos" onClose={() => setModal(null)}>
           <CategoriasModal c={c} categorias={d.categorias} acciones={acciones} />
+        </Modal>
+      )}
+      {modal === "reparto" && (
+        <Modal c={c} titulo="Reparto de cada venta" onClose={() => setModal(null)}>
+          <RepartoModal c={c} fondos={neg.fondos} base={perfil?.negocio_base || "total"} desde={perfil?.negocio_desde || ""}
+            onGuardar={async (r) => { if (await acciones.guardarReparto(r)) setModal(null); }} />
         </Modal>
       )}
       {modal === "revive" && (
@@ -1067,7 +1198,7 @@ function FormRegistro({ c, tipo, inicial, editar, extras, onSubmit, onCancel }) 
       } else if (f.t === "date") out = x || todayISO();
       else if (f.t === "month") out = esMes(x) ? x : mesKey(new Date());
       else if (f.t === "check") out = !!x;
-      else if (f.t === "cat") out = x === "" ? null : Number(x);
+      else if (f.t === "ref") out = x === "" || x == null ? null : Number(x);
       else out = typeof x === "string" ? x.trim() : x;
       if (f.req && !out) return;
       payload[f.k] = out;
@@ -1077,7 +1208,6 @@ function FormRegistro({ c, tipo, inicial, editar, extras, onSubmit, onCancel }) 
     setEnviando(false);
   };
 
-  const cats = extras?.categorias || [];
 
   return (
     <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1096,13 +1226,13 @@ function FormRegistro({ c, tipo, inicial, editar, extras, onSubmit, onCancel }) 
               <select value={v[f.k]} onChange={(e) => set(f.k, e.target.value)}>
                 {f.op.map((o) => (typeof o === "string" ? { v: o, l: o } : o)).map((o) => <option key={o.v} value={o.v}>{o.l}</option>)}
               </select>
-            ) : f.t === "cat" ? (
+            ) : f.t === "ref" ? (
               <>
-                <select value={v[f.k]} onChange={(e) => set(f.k, e.target.value)}>
-                  <option value="">Sin categoría</option>
-                  {cats.map((k) => <option key={k.id} value={k.id}>{k.nombre}</option>)}
+                <select value={v[f.k]} required={f.req} onChange={(e) => set(f.k, e.target.value)}>
+                  {(!f.req || v[f.k] === "") && <option value="">{f.vacio || "Elige uno"}</option>}
+                  {(extras?.[f.src] || []).map((k) => <option key={k.id} value={k.id}>{k.nombre}</option>)}
                 </select>
-                {cats.length === 0 && <span style={{ fontSize: 11 }}>Crea categorías en la pestaña Gastos → Categorías.</span>}
+                {(extras?.[f.src] || []).length === 0 && f.ayuda && <span style={{ fontSize: 11 }}>{f.ayuda}</span>}
               </>
             ) : (
               <input type={f.t} inputMode={f.t === "number" ? "numeric" : undefined}
@@ -1442,7 +1572,7 @@ function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias }
         </div>
         <div style={{ fontSize: 14, color: c.muted, lineHeight: 1.5 }}>
           Entraron <b style={{ color: c.green, fontWeight: 600 }}>{fmt(x.ingresosMes)}</b>
-          {x.reviveMes ? <> (de Revive Lab {fmt(x.reviveMes)}, con {fmt(x.gananciaReviveMes)} de ganancia)</> : null}; {partes.slice(0, -1).join(", ")}{partes.length > 1 ? " y " : ""}{partes[partes.length - 1]}.
+          {x.parteMes ? <> (incluye {fmt(x.parteMes)} que te tocan de Revive Lab)</> : null}; {partes.slice(0, -1).join(", ")}{partes.length > 1 ? " y " : ""}{partes[partes.length - 1]}.
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 18 }}>
           <button className="btn" onClick={() => setModal("variable")}><Plus size={15} /> Gasto</button>
@@ -1685,31 +1815,23 @@ function GastosTab({ c, gastos, pagosMes, mes, pagado, pendiente, totalFijos, at
   );
 }
 
-function IngresosTab({ c, ingresos, ventas, mes, pendientes, onRegistrar, onSel, sel, onAdd }) {
+function IngresosTab({ c, ingresos, parteRevive, onNegocio, mes, pendientes, onRegistrar, onSel, sel, onAdd }) {
   const [todos, setTodos] = useState(false);
   const [q, setQ] = useState("");
   const nq = norm(q);
-  const delMes = (f) => f.slice(0, 7) === mes;
-  // Ingresos propios + ventas de Revive Lab (si está conectado), en una sola lista
-  const filas = [
-    ...ingresos.map((i) => ({ k: "i" + i.id, tipo: "ingreso", id: i.id, fecha: i.fecha, titulo: i.descripcion || "Ingreso", monto: i.monto, recurrente: i.recurrente })),
-    ...(ventas || []).map((v) => ({ k: "v" + v.id, tipo: "venta", id: v.id, fecha: v.fecha, titulo: v.detalle, monto: v.dinero, ganancia: v.ganancia, revive: true })),
-  ].sort((a, b) => b.fecha.localeCompare(a.fecha));
-  const lista = filas
-    .filter((f) => nq || todos || delMes(f.fecha))
-    .filter((f) => !nq || norm(f.titulo + (f.revive ? " revive lab" : "")).includes(nq));
-  const total = sum(lista.map((f) => f.monto));
-  const deRevive = lista.filter((f) => f.revive);
+  const base = nq || todos ? ingresos : ingresos.filter((i) => i.fecha.slice(0, 7) === mes);
+  const lista = base.filter((i) => !nq || norm(i.descripcion || "ingreso").includes(nq));
+  const vistaMes = !nq && !todos;
+  const parte = vistaMes && parteRevive ? parteRevive.monto : 0;
+  const total = sum(lista.map((i) => i.monto)) + parte;
   const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
   const etiquetaTotal = nq ? "Total encontrado" : todos ? "Total histórico" : "Total del mes";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Cifras c={c} items={ventas ? [
-        { l: etiquetaTotal, v: fmt(total), col: c.green },
-        { l: "De Revive Lab", v: fmt(sum(deRevive.map((f) => f.monto))) },
-        { l: "Ganancia Revive Lab", v: fmt(sum(deRevive.map((f) => f.ganancia))), col: c.green },
-      ] : [{ l: etiquetaTotal, v: fmt(total), col: c.green }, { l: "Registros", v: String(lista.length) }]} />
+      <Cifras c={c} items={parteRevive && vistaMes
+        ? [{ l: etiquetaTotal, v: fmt(total), col: c.green }, { l: "Tu parte de Revive Lab", v: fmt(parte), onClick: onNegocio }]
+        : [{ l: etiquetaTotal, v: fmt(total), col: c.green }, { l: "Registros", v: String(lista.length) }]} />
 
       {pendientes.length > 0 && (
         <section className="card" style={{ padding: 0, overflow: "hidden" }}>
@@ -1739,31 +1861,256 @@ function IngresosTab({ c, ingresos, ventas, mes, pendientes, onRegistrar, onSel,
         <CabeceraLista c={c} titulo="Ingresos" onAdd={onAdd} extra={
           !nq && <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => setTodos(!todos)}>{todos ? "Solo este mes" : "Ver todos"}</button>
         } />
-        <div className="filtros"><Buscador value={q} onChange={setQ} ph="Buscar ingreso o venta" /></div>
-        {lista.length === 0 ? <Vacio c={c} texto={nq ? "Nada coincide con la búsqueda." : todos ? "Sin ingresos registrados." : "Sin ingresos este mes."} /> : lista.map((f) => {
-          const neg = f.monto < 0;
-          return (
-            <div key={f.k} className={`row ${sel?.tipo === f.tipo && sel.id === f.id ? "sel" : ""}`} onClick={() => onSel(f.tipo, f.id)}>
+        <div className="filtros"><Buscador value={q} onChange={setQ} ph="Buscar ingreso" /></div>
+        {parte !== 0 && (
+          <div className="row" onClick={onNegocio}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+              <div style={{ width: 36, height: 36, borderRadius: 10, background: c.accentSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                <Store size={16} color={c.accent} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 500 }}>Tu parte de Revive Lab</div>
+                <div style={{ fontSize: 12, color: c.muted }}>{parteRevive.pct}% de las ventas de {mesTxt} · ver negocio</div>
+              </div>
+            </div>
+            <div style={{ fontWeight: 700, color: parte < 0 ? c.red : c.green, whiteSpace: "nowrap" }}>{parte < 0 ? "−" : "+"}{fmt(Math.abs(parte))}</div>
+          </div>
+        )}
+        {lista.length === 0 && parte === 0 ? <Vacio c={c} texto={nq ? "Nada coincide con la búsqueda." : todos ? "Sin ingresos registrados." : "Sin ingresos este mes."} /> : lista.map((i) => (
+          <div key={i.id} className={`row ${sel?.tipo === "ingreso" && sel.id === i.id ? "sel" : ""}`} onClick={() => onSel("ingreso", i.id)}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+              <div style={{ width: 36, height: 36, borderRadius: 10, background: c.greenSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                <ArrowUpRight size={17} color={c.green} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, display: "flex", alignItems: "center", gap: 6 }}>
+                  {i.descripcion || "Ingreso"} {i.recurrente && <Repeat size={12} color={c.muted} aria-label="Recurrente" />}
+                </div>
+                <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(i.fecha)}</div>
+              </div>
+            </div>
+            <div style={{ fontWeight: 700, color: c.green, whiteSpace: "nowrap" }}>+{fmt(i.monto)}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ───────────────────────── Negocio (Revive Lab) ─────────────────────────
+function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSel, sel, setModal, acciones }) {
+  const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
+  const ventasMes = ventas.filter((v) => v.fecha.slice(0, 7) === mes);
+  const movMes = movimientos.filter((m) => m.fecha.slice(0, 7) === mes);
+  const sinFondos = neg.fondos.length === 0;
+  const fila = (activa) => `row ${activa ? "sel" : ""}`;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <Cifras c={c} items={[
+        { l: "Ventas de " + mesTxt, v: fmt(sum(ventasMes.map((v) => v.dinero))) },
+        { l: "Ganancia", v: fmt(sum(ventasMes.map((v) => v.ganancia))), col: c.green },
+        { l: "Para ti", v: fmt(neg.personalDe(mes)), col: c.accent },
+      ]} />
+
+      {sinFondos ? (
+        <section className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="titulo">Define cómo se reparte cada venta</div>
+          <div className="sub" style={{ lineHeight: 1.6 }}>
+            Cada venta se divide en fondos con un porcentaje. Sugerencia para partir: Reinversión 50%, Gastos del negocio 10%, Deudas 10%, Ahorro 20% y 10% para ti (esa parte pasa a tus ingresos personales). Después lo cambias como quieras.
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn" onClick={acciones.repartoSugerido}><Check size={14} /> Usar el sugerido</button>
+            <button className="btn ghost" onClick={() => setModal("reparto")}><Pencil size={14} /> Armar el mío</button>
+          </div>
+        </section>
+      ) : (
+        <section className="card" style={{ padding: 0, overflow: "hidden" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, padding: "18px 20px 14px", flexWrap: "wrap" }}>
+            <div>
+              <div className="titulo">Fondos</div>
+              <div className="sub" style={{ marginTop: 2 }}>
+                % de {base === "ganancia" ? "la ganancia" : "la venta completa"}{desde ? ` · ventas desde el ${fechaCL(desde)}` : ""}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => setModal("reparto")}><Pencil size={14} /> Reparto</button>
+              <button className="btn" style={{ padding: "8px 12px" }} onClick={() => setModal("negocioMov")}><Minus size={14} /> Usar</button>
+            </div>
+          </div>
+          {neg.pctTotal !== 100 && (
+            <div style={{ margin: "0 20px 12px", padding: "10px 12px", borderRadius: 10, background: c.amberSoft, color: c.amber, fontSize: 13 }}>
+              Los porcentajes suman {neg.pctTotal}%, no 100%. Corrige el reparto para que cuadre.
+            </div>
+          )}
+          {neg.fondos.map((f) => (
+            <div key={f.id} className="row" style={{ cursor: "default", alignItems: "flex-start" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-                <div style={{ width: 36, height: 36, borderRadius: 10, background: f.revive ? c.accentSoft : c.greenSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                  {f.revive ? <Store size={16} color={c.accent} /> : <ArrowUpRight size={17} color={c.green} />}
+                <div style={{ width: 36, height: 36, borderRadius: 10, background: f.personal ? c.greenSoft : c.accentSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  {f.personal ? <Wallet size={16} color={c.green} /> : <PiggyBank size={16} color={c.accent} />}
                 </div>
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 14, fontWeight: 500, display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{f.titulo}</span>
-                    {f.recurrente && <Repeat size={12} color={c.muted} aria-label="Recurrente" style={{ flexShrink: 0 }} />}
+                  <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {f.nombre} <span className="pill" style={{ background: c.card2, color: c.muted }}>{f.porcentaje}%</span>
                   </div>
-                  <div style={{ fontSize: 12, color: c.muted }}>
-                    {fechaCL(f.fecha)}{f.revive ? ` · Revive Lab · ganancia ${fmt(f.ganancia)}` : ""}
+                  <div style={{ fontSize: 12, color: c.muted, marginTop: 2 }}>
+                    {f.personal
+                      ? `Pasa a tus ingresos · ${fmt(f.asignadoMes)} en ${mesTxt}`
+                      : `+${fmt(f.asignadoMes)} en ${mesTxt}${f.usadoMes ? ` · usaste ${fmt(f.usadoMes)}` : ""}`}
                   </div>
                 </div>
               </div>
-              <div style={{ fontWeight: 700, color: neg ? c.red : c.green, whiteSpace: "nowrap" }}>{neg ? "−" : "+"}{fmt(Math.abs(f.monto))}</div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontWeight: 700, fontSize: 15, whiteSpace: "nowrap", color: f.personal ? c.green : f.saldo < 0 ? c.red : c.ink }}>{fmt(f.personal ? f.asignado : f.saldo)}</div>
+                <div style={{ fontSize: 11, color: c.muted }}>{f.personal ? "total" : "disponible"}</div>
+              </div>
             </div>
-          );
-        })}
-      </div>
+          ))}
+        </section>
+      )}
+
+      {/* Metas del negocio */}
+      <section className="card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, gap: 8 }}>
+          <div className="titulo">Metas del negocio</div>
+          <button className="icon-btn" style={{ fontSize: 13, gap: 6 }} onClick={() => setModal("negocioMeta")}><Plus size={14} /> Nueva</button>
+        </div>
+        {metas.length === 0 ? (
+          <div className="sub">Ej. "Estación de soldadura $150.000" llenándose con el fondo de Ahorro.</div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            {metas.map((m) => {
+              const juntado = m.fondo_id ? Math.max(0, Math.min(m.monto_objetivo, neg.saldoDe(m.fondo_id))) : 0;
+              const pct = Math.round((juntado / m.monto_objetivo) * 100);
+              const ok = pct >= 100;
+              return (
+                <button key={m.id} className="stat" style={{ gap: 6, outline: sel?.tipo === "negocioMeta" && sel.id === m.id ? `2px solid ${c.accent}` : "none", borderRadius: 8 }} onClick={() => onSel("negocioMeta", m.id)}>
+                  <span style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 14 }}>
+                    <span style={{ fontWeight: 600 }}>{m.nombre}</span>
+                    <span style={{ color: ok ? c.green : c.muted }}>{ok ? "Alcanzada" : pct + "%"}</span>
+                  </span>
+                  <Barra c={c} pct={pct} color={ok ? c.green : c.accent} />
+                  <span className="sub">{fmt(juntado)} de {fmt(m.monto_objetivo)} · {m.fondo_id ? "fondo " + neg.nombreDe(m.fondo_id) : "sin fondo asignado"}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Ventas del mes */}
+      <section className="card" style={{ padding: 0, overflow: "hidden" }}>
+        <div className="titulo" style={{ padding: "18px 20px 14px" }}>Ventas de {mesTxt}</div>
+        {ventasMes.length === 0 ? <Vacio c={c} texto="Sin ventas este mes en Revive Lab." /> : ventasMes.map((v) => (
+          <div key={v.id} className={fila(sel?.tipo === "venta" && sel.id === v.id)} onClick={() => onSel("venta", v.id)}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+              <div style={{ width: 36, height: 36, borderRadius: 10, background: c.accentSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                <Store size={16} color={c.accent} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{v.detalle}</div>
+                <div style={{ fontSize: 12, color: c.muted }}>
+                  {fechaCL(v.fecha)} · ganancia {fmt(v.ganancia)}{!neg.cuenta(v) ? " · no se reparte" : ""}
+                </div>
+              </div>
+            </div>
+            <div style={{ fontWeight: 700, color: v.dinero < 0 ? c.red : c.green, whiteSpace: "nowrap" }}>{v.dinero < 0 ? "−" : "+"}{fmt(Math.abs(v.dinero))}</div>
+          </div>
+        ))}
+      </section>
+
+      {/* Usos de los fondos */}
+      <section className="card" style={{ padding: 0, overflow: "hidden" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 20px 14px", gap: 8 }}>
+          <div className="titulo">Usos de los fondos en {mesTxt}</div>
+          {!sinFondos && <button className="icon-btn" style={{ fontSize: 13, gap: 6 }} onClick={() => setModal("negocioMov")}><Plus size={14} /> Registrar</button>}
+        </div>
+        {movMes.length === 0 ? <Vacio c={c} texto="Cuando compres stock, pagues una deuda o un gasto del negocio, regístralo aquí para que baje del fondo." /> : movMes.map((m) => (
+          <div key={m.id} className={fila(sel?.tipo === "negocioMov" && sel.id === m.id)} onClick={() => onSel("negocioMov", m.id)}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 14, fontWeight: 500 }}>{m.descripcion || "Uso de fondo"}</div>
+              <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(m.fecha)} · {neg.nombreDe(m.fondo_id)}</div>
+            </div>
+            <div style={{ fontWeight: 700, color: c.red, whiteSpace: "nowrap" }}>−{fmt(m.monto)}</div>
+          </div>
+        ))}
+      </section>
     </div>
+  );
+}
+
+function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
+  const [filas, setFilas] = useState(() =>
+    fondos.length
+      ? fondos.map((f) => ({ id: f.id, nombre: f.nombre, porcentaje: String(f.porcentaje), personal: f.personal, usado: f.usado }))
+      : FONDOS_SUGERIDOS.map((f) => ({ ...f, porcentaje: String(f.porcentaje) }))
+  );
+  const [base, setBase] = useState(base0);
+  const [desde, setDesde] = useState(desde0 || "");
+  const [guardando, setGuardando] = useState(false);
+  const pct = (f) => Math.max(0, Math.min(100, Math.round(Number(f.porcentaje)) || 0));
+  const total = sum(filas.map(pct));
+  const valido = total === 100 && filas.length > 0 && filas.every((f) => f.nombre.trim());
+  const cambiar = (i, cambios) => setFilas((fs) => fs.map((f, k) => (k === i ? { ...f, ...cambios } : f)));
+  const quitar = (i) => {
+    const f = filas[i];
+    if (f.id && f.usado > 0 && !window.confirm(`"${f.nombre}" tiene usos registrados. Si lo quitas, esos usos también se borran. ¿Seguir?`)) return;
+    setFilas((fs) => fs.filter((_, k) => k !== i));
+  };
+  const guardar = async (e) => {
+    e.preventDefault();
+    if (!valido) return;
+    setGuardando(true);
+    const ids = new Set(filas.filter((f) => f.id).map((f) => f.id));
+    await onGuardar({
+      filas: filas.map((f) => ({ id: f.id, nombre: f.nombre.trim(), porcentaje: pct(f), personal: !!f.personal })),
+      borrados: fondos.filter((f) => !ids.has(f.id)).map((f) => f.id),
+      base, desde,
+    });
+    setGuardando(false);
+  };
+
+  return (
+    <form onSubmit={guardar} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <label className="lbl">Los porcentajes se sacan de
+        <select value={base} onChange={(e) => setBase(e.target.value)}>
+          <option value="total">La venta completa</option>
+          <option value="ganancia">Solo la ganancia</option>
+        </select>
+        <span style={{ fontSize: 11 }}>{base === "total" ? "Se reparte toda la plata que entra por cada venta." : "Se reparte solo lo que ganas; lo que costó el producto no entra al reparto."}</span>
+      </label>
+
+      {filas.map((f, i) => (
+        <div key={f.id || "n" + i} style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 12, borderTop: `1px solid ${c.line}` }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) 76px 36px", gap: 8, alignItems: "center" }}>
+            <input value={f.nombre} placeholder="Nombre del fondo" onChange={(e) => cambiar(i, { nombre: e.target.value })} aria-label="Nombre del fondo" />
+            <div style={{ position: "relative" }}>
+              <input type="number" inputMode="numeric" min={0} max={100} value={f.porcentaje} onChange={(e) => cambiar(i, { porcentaje: e.target.value })} style={{ paddingRight: 24 }} aria-label="Porcentaje" />
+              <span style={{ position: "absolute", right: 10, top: "50%", transform: "translateY(-50%)", color: c.muted, fontSize: 14, pointerEvents: "none" }}>%</span>
+            </div>
+            <button type="button" className="icon-btn" onClick={() => quitar(i)} aria-label="Quitar fondo"><Trash2 size={15} /></button>
+          </div>
+          <label className="chk" style={{ fontSize: 13, color: c.muted }}>
+            <input type="checkbox" checked={!!f.personal} onChange={(e) => cambiar(i, { personal: e.target.checked })} /> Esta parte pasa a mis ingresos personales
+          </label>
+        </div>
+      ))}
+
+      <button type="button" className="btn ghost" onClick={() => setFilas((fs) => [...fs, { nombre: "", porcentaje: "0", personal: false }])}><Plus size={14} /> Agregar fondo</button>
+
+      <div style={{ fontSize: 14, fontWeight: 600, color: total === 100 ? c.green : c.red }}>
+        Suma: {total}% {total === 100 ? "✓" : total < 100 ? `(faltan ${100 - total}%)` : `(sobran ${total - 100}%)`}
+      </div>
+
+      <label className="lbl">Contar ventas desde (opcional)
+        <input type="date" value={desde} onChange={(e) => setDesde(e.target.value)} />
+        <span style={{ fontSize: 11 }}>Si la plata de las ventas antiguas ya la gastaste, pon desde cuándo empiezas a repartir. Vacío = todas las ventas.</span>
+      </label>
+
+      <div className="sub" style={{ fontSize: 12, lineHeight: 1.5 }}>Si cambias los porcentajes, el reparto se recalcula para todas las ventas que cuentan.</div>
+
+      <button className="btn" disabled={!valido || guardando}>{guardando ? <Loader2 size={14} className="spin" /> : <Check size={14} />} Guardar reparto</button>
+    </form>
   );
 }
 
