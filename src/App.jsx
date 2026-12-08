@@ -15,7 +15,7 @@ import {
   LayoutDashboard, Receipt, TrendingUp, Target, Plus, Trash2, Pencil, Check, X,
   Sun, Moon, Circle, CheckCircle2, ArrowUpRight, ArrowDownLeft, ArrowLeftRight,
   Wallet, LogOut, Upload, ChevronLeft, ChevronRight, MoreVertical, Cloud, CloudOff,
-  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank, Package,
+  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank, Package, Scale, Undo2,
 } from "lucide-react";
 
 // ───────────────────────── Supabase ─────────────────────────
@@ -108,47 +108,110 @@ const repartir = (base, fondos) => {
     return m;
   });
 };
-function calcularNegocio({ ventas, fondos, movimientos, base, desde, mes }) {
+// Cálculo de los fondos del negocio.
+// - Cada venta tiene un reparto sugerido; tú decides si lo agregas a los fondos ("aplicada") o no ("omitida").
+// - Cuadre: declaras cuánta plata tienes de verdad. Ese total se reparte por % en los fondos y,
+//   desde ese momento, todo lo que registres (ventas, ingresos, gastos, préstamos) lo va moviendo.
+//   Los fondos del negocio cambian con las ventas que agregues y lo que uses; lo que sobra es tu plata libre.
+function calcularNegocio({ ventas, fondos, movimientos, decisiones, cuadre, flujos, base, mes }) {
   const fs = [...fondos].sort((a, b) => a.orden - b.orden || a.id - b.id);
-  const cuenta = (v) => !desde || v.fecha >= desde;
-  const baseDe = (v) => (base === "ganancia" ? v.ganancia : v.dinero);
-  // Modo costo_ganancia: lo invertido vuelve entero a un fondo y solo se reparte la ganancia
+  const negocio = fs.filter((f) => !f.personal);
+  const personales = fs.filter((f) => f.personal);
   let iCosto = fs.findIndex((f) => f.recibe_costo);
   if (iCosto < 0) iCosto = fs.findIndex((f) => !f.personal);
   if (iCosto < 0) iCosto = 0;
-  const asignado = {}, asignadoMes = {}, usado = {}, usadoMes = {};
-  fs.forEach((f) => { asignado[f.id] = 0; asignadoMes[f.id] = 0; usado[f.id] = 0; usadoMes[f.id] = 0; });
-  const repartoVenta = {};
-  const personalPorMes = {};
-  for (const v of ventas.filter(cuenta)) {
+
+  // Reparto sugerido de una venta según el modo elegido
+  const repartoCache = {};
+  const repartoDe = (v) => {
+    if (repartoCache[v.id]) return repartoCache[v.id];
     let r;
-    if (base === "costo_ganancia") {
+    if (!fs.length) r = [];
+    else if (base === "costo_ganancia") {
       const costoParte = v.dinero > 0 ? Math.min(v.costo, v.dinero) : v.dinero;
       r = repartir(v.dinero - costoParte, fs);
-      if (fs.length) r[iCosto] += costoParte;
-    } else r = repartir(baseDe(v), fs);
-    const m = v.fecha.slice(0, 7);
-    repartoVenta[v.id] = fs.map((f, i) => ({ fondo: f, monto: r[i] }));
-    fs.forEach((f, i) => {
-      asignado[f.id] += r[i];
-      if (m === mes) asignadoMes[f.id] += r[i];
-      if (f.personal) personalPorMes[m] = (personalPorMes[m] || 0) + r[i];
+      r[iCosto] += costoParte;
+    } else r = repartir(base === "ganancia" ? v.ganancia : v.dinero, fs);
+    return (repartoCache[v.id] = fs.map((f, i) => ({ fondo: f, monto: r[i] })));
+  };
+
+  // "Después del cuadre" se mide con la hora del servidor
+  const tCuadre = cuadre ? Date.parse(cuadre.created_at) : null;
+  const despues = (ts) => tCuadre == null || (ts != null && Date.parse(ts) > tCuadre);
+  const estadoDe = (v) => {
+    const dec = decisiones[v.id];
+    if (!dec) return { estado: "pendiente", bloqueada: false };
+    // Lo decidido antes del último cuadre ya está dentro de la plata que declaraste: no se puede cambiar
+    const bloqueada = dec.estado === "cuadre" || (tCuadre != null && Date.parse(dec.updated_at) <= tCuadre);
+    return { estado: dec.estado, bloqueada, cuadreId: dec.cuadre_id };
+  };
+  const cuentaEnFondos = (v) => {
+    const e = estadoDe(v);
+    return e.estado === "aplicada" && !e.bloqueada;
+  };
+
+  const saldo = {}, asignadoMes = {}, usadoMes = {};
+  fs.forEach((f) => { saldo[f.id] = 0; asignadoMes[f.id] = 0; usadoMes[f.id] = 0; });
+  if (tCuadre != null && fs.length) repartir(cuadre.monto, fs).forEach((m, i) => { saldo[fs[i].id] += m; });
+  for (const v of ventas) {
+    const e = estadoDe(v);
+    if (e.estado !== "aplicada") continue;
+    const enMes = v.fecha.slice(0, 7) === mes;
+    repartoDe(v).forEach(({ fondo, monto }) => {
+      if (!e.bloqueada) saldo[fondo.id] += monto;
+      if (enMes) asignadoMes[fondo.id] += monto;
     });
   }
-  movimientos.forEach((x) => {
-    if (!(x.fondo_id in usado)) return;
-    usado[x.fondo_id] += x.monto;
+  for (const x of movimientos) {
+    if (!(x.fondo_id in saldo)) continue;
+    if (despues(x.created_at)) saldo[x.fondo_id] -= x.monto;
     if (x.fecha.slice(0, 7) === mes) usadoMes[x.fondo_id] += x.monto;
-  });
-  const filas = fs.map((f) => ({ ...f, asignado: asignado[f.id], asignadoMes: asignadoMes[f.id], usado: usado[f.id], usadoMes: usadoMes[f.id], saldo: asignado[f.id] - usado[f.id] }));
+  }
+
+  // Plata real estimada desde el último cuadre
+  let plataHoy = null, movimientoDesdeCuadre = null;
+  if (tCuadre != null) {
+    const ventaNueva = (v) => { const e = estadoDe(v); return e.estado === "pendiente" || !e.bloqueada; };
+    const f = flujos;
+    const prest = Object.fromEntries(f.prestamos.map((p) => [p.id, p]));
+    const entradas =
+      sum(ventas.filter(ventaNueva).map((v) => v.dinero)) +
+      sum(f.ingresos.filter((i) => despues(i.created_at)).map((i) => i.monto)) +
+      sum(f.prestamos.filter((p) => p.tipo === "debo" && despues(p.created_at)).map((p) => p.monto)) +
+      sum(f.abonos.filter((a) => prest[a.prestamo_id]?.tipo !== "debo" && despues(a.created_at)).map((a) => a.monto));
+    const salidas =
+      sum(f.gastos.filter((g) => despues(g.created_at)).map((g) => g.monto)) +
+      sum(f.pagos.filter((p) => despues(p.pagado_en)).map((p) => p.monto)) +
+      sum(movimientos.filter((x) => despues(x.created_at)).map((x) => x.monto)) +
+      sum(f.prestamos.filter((p) => p.tipo !== "debo" && despues(p.created_at)).map((p) => p.monto)) +
+      sum(f.abonos.filter((a) => prest[a.prestamo_id]?.tipo === "debo" && despues(a.created_at)).map((a) => a.monto));
+    plataHoy = cuadre.monto + entradas - salidas;
+    movimientoDesdeCuadre = { entradas, salidas };
+    // Lo que no está apartado para el negocio es tu plata libre: se reparte entre los fondos personales
+    if (personales.length) {
+      const libre = plataHoy - sum(negocio.map((x) => saldo[x.id]));
+      const pesos = personales.map((x) => x.porcentaje || 0);
+      const totalPeso = sum(pesos) || personales.length;
+      let resto = libre;
+      personales.forEach((x, i) => {
+        const m = i === personales.length - 1 ? resto : Math.round((libre * (pesos[i] || (sum(pesos) ? 0 : 1))) / totalPeso);
+        saldo[x.id] = m;
+        resto -= m;
+      });
+    }
+  }
+
+  const filas = fs.map((f) => ({ ...f, saldo: saldo[f.id], asignadoMes: asignadoMes[f.id], usadoMes: usadoMes[f.id] }));
+  const pendientes = ventas.filter((v) => estadoDe(v).estado === "pendiente").sort((a, b) => b.fecha.localeCompare(a.fecha));
   return {
     fondos: filas,
     usables: filas.filter((f) => !f.personal),
-    repartoVenta,
-    cuenta,
-    personalDe: (key) => personalPorMes[key] || 0,
+    repartoDe, estadoDe, cuentaEnFondos, pendientes,
+    cuadre, plataHoy, movimientoDesdeCuadre,
+    sinAsignar: tCuadre != null && !personales.length ? plataHoy - sum(negocio.map((x) => saldo[x.id])) : null,
+    personalDe: (key) => sum(ventas.filter((v) => v.fecha.slice(0, 7) === key && estadoDe(v).estado === "aplicada")
+      .flatMap((v) => repartoDe(v).filter((x) => x.fondo.personal).map((x) => x.monto))),
     pctTotal: sum(fs.map((f) => f.porcentaje)),
-    pctPersonal: sum(fs.filter((f) => f.personal).map((f) => f.porcentaje)),
     saldoDe: (id) => filas.find((f) => f.id === id)?.saldo ?? 0,
     nombreDe: (id) => filas.find((f) => f.id === id)?.nombre || "—",
     fondoCosto: base === "costo_ganancia" && fs.length ? fs[iCosto] : null,
@@ -646,8 +709,8 @@ const NAV = [
   { key: "metas", label: "Metas", corto: "Metas", icon: Target },
 ];
 const NAV_NEGOCIO = { key: "negocio", label: "Revive Lab", corto: "Negocio", icon: Briefcase };
-const TABLAS_RT = ["profiles", "gastos_fijos", "pagos", "ingresos", "prestamos", "metas", "gastos", "categorias", "aportes", "abonos", "negocio_fondos", "negocio_movimientos", "negocio_metas"];
-const VACIO = { gastos: [], pagos: [], ingresos: [], prestamos: [], metas: [], variables: [], categorias: [], aportes: [], abonos: [], fondos: [], negMov: [], negMetas: [] };
+const TABLAS_RT = ["profiles", "gastos_fijos", "pagos", "ingresos", "prestamos", "metas", "gastos", "categorias", "aportes", "abonos", "negocio_fondos", "negocio_movimientos", "negocio_metas", "negocio_cuadres", "negocio_ventas"];
+const VACIO = { gastos: [], pagos: [], ingresos: [], prestamos: [], metas: [], variables: [], categorias: [], aportes: [], abonos: [], fondos: [], negMov: [], negMetas: [], cuadres: [], decisiones: [] };
 
 function Finanzas({ user }) {
   const [perfil, setPerfil] = useState(null);
@@ -703,12 +766,14 @@ function Finanzas({ user }) {
       q("negocio_fondos", "orden", true),
       q("negocio_movimientos", "fecha", false),
       q("negocio_metas", "created_at", true),
+      q("negocio_cuadres", "created_at", false),
+      q("negocio_ventas", "updated_at", true, "venta_id"),
     ]);
     const conError = res.find((r) => r.error);
     if (conError) { setSync("error"); setErrMsg(conError.error.message); return false; }
-    const [p, g, pa, i, pr, m, v, ca, ap, ab, nf, nm, nme] = res.map((r) => r.data);
+    const [p, g, pa, i, pr, m, v, ca, ap, ab, nf, nm, nme, cu, dv] = res.map((r) => r.data);
     setPerfil(p || { id: user.id, nombre: user.email.split("@")[0], tema: "dark" });
-    setD({ gastos: g, pagos: pa, ingresos: i, prestamos: pr, metas: m, variables: v, categorias: ca, aportes: ap, abonos: ab, fondos: nf, negMov: nm, negMetas: nme });
+    setD({ gastos: g, pagos: pa, ingresos: i, prestamos: pr, metas: m, variables: v, categorias: ca, aportes: ap, abonos: ab, fondos: nf, negMov: nm, negMetas: nme, cuadres: cu, decisiones: dv });
     return true;
   }, [user.id, user.email]);
 
@@ -794,10 +859,12 @@ function Finanzas({ user }) {
   const gastadoVar = sum(variablesMes.map((g) => g.monto));
   const aportesMes = sum(d.aportes.filter((a) => enMes(a.fecha)).map((a) => a.monto));
   // Negocio: las ventas se reparten en fondos; a tus finanzas personales solo entra la parte "para ti"
+  const decisiones = useMemo(() => Object.fromEntries(d.decisiones.map((x) => [x.venta_id, x])), [d.decisiones]);
   const neg = useMemo(() => calcularNegocio({
-    ventas: rl.ventas, fondos: d.fondos, movimientos: d.negMov, mes,
-    base: perfil?.negocio_base || "total", desde: perfil?.negocio_desde || null,
-  }), [rl.ventas, d.fondos, d.negMov, mes, perfil?.negocio_base, perfil?.negocio_desde]);
+    ventas: rl.ventas, fondos: d.fondos, movimientos: d.negMov, decisiones, cuadre: d.cuadres[0] || null, mes,
+    flujos: { ingresos: d.ingresos, gastos: d.variables, pagos: d.pagos, prestamos: d.prestamos, abonos: d.abonos },
+    base: perfil?.negocio_base || "total",
+  }), [rl.ventas, d.fondos, d.negMov, decisiones, d.cuadres, d.ingresos, d.variables, d.pagos, d.prestamos, d.abonos, mes, perfil?.negocio_base]);
   // Revive Lab: la plata es tuya, así que cada venta entra completa (lo que recibiste de verdad)
   // y lo que gastas desde los fondos del negocio (stock, deudas...) sale de tu bolsillo.
   const ventasMes = rl.ventas.filter((v) => enMes(v.fecha));
@@ -904,6 +971,24 @@ function Finanzas({ user }) {
     exportar: () => exportarCSV(d, rl.ventas, neg),
     repartoSugerido: () => run(() => supabase.from("negocio_fondos").insert(FONDOS_SUGERIDOS.map((f, i) => ({ ...f, orden: i })))),
     // filas: [{ id?, nombre, porcentaje, personal }] en orden; borrados: ids que ya no están
+    // Decidir qué hacer con una o varias ventas (aplicada | omitida); null = volver a "por decidir"
+    decidirVentas: (ids, estado) => run(() =>
+      estado
+        ? supabase.from("negocio_ventas").upsert(ids.map((venta_id) => ({ venta_id, estado, cuadre_id: null })), { onConflict: "user_id,venta_id" })
+        : supabase.from("negocio_ventas").delete().in("venta_id", ids)),
+    // Cuadre: guarda la plata real y marca las ventas que faltaban por decidir como "ya incluidas"
+    cuadrar: (monto) => run(async () => {
+      const { data, error } = await supabase.from("negocio_cuadres").insert({ monto }).select("id").single();
+      if (error) return { error };
+      const ids = neg.pendientes.map((v) => v.id);
+      if (!ids.length) return null;
+      return supabase.from("negocio_ventas").upsert(ids.map((venta_id) => ({ venta_id, estado: "cuadre", cuadre_id: data.id })), { onConflict: "user_id,venta_id" });
+    }),
+    deshacerCuadre: () => {
+      const k = d.cuadres[0];
+      if (!k || !window.confirm(`¿Borrar el cuadre del ${fechaCL(isoLocal(new Date(k.created_at)))} por ${fmt(k.monto)}? Las ventas que quedaron incluidas en él vuelven a "por decidir".`)) return;
+      return run(() => supabase.from("negocio_cuadres").delete().eq("id", k.id));
+    },
     guardarReparto: ({ filas, borrados, base, desde }) => run(async () => {
       for (const id of borrados) {
         const { error } = await supabase.from("negocio_fondos").delete().eq("id", id);
@@ -1005,7 +1090,7 @@ function Finanzas({ user }) {
   const iniciales = iniDe(perfil?.nombre || user.email);
   const x = {
     mes, mesTxt, ingresosMes, disponible, totalFijos, gastadoVar, aportesMes, pendiente, porCobrar, deudas, ahorro,
-    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, reviveMes, gananciaReviveMes, gastoNegocioMes,
+    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, reviveMes, gananciaReviveMes, gastoNegocioMes, plataHoy: rl.estado === "ok" ? neg.plataHoy : null,
   };
 
   return (
@@ -1038,6 +1123,7 @@ function Finanzas({ user }) {
                 {key === "ingresos" && recurrentesPend.length > 0 && <span className="badge" style={{ background: c.greenSoft, color: c.green }}>{recurrentesPend.length}</span>}
                 {key === "prestamos" && prestamosPend > 0 && <span className="badge" style={{ background: c.amberSoft, color: c.amber }}>{prestamosPend}</span>}
                 {key === "metas" && d.metas.length > 0 && <span className="badge" style={{ background: c.card2, color: c.muted }}>{d.metas.length}</span>}
+                {key === "negocio" && neg.fondos.length > 0 && neg.pendientes.length > 0 && <span className="badge" style={{ background: c.amberSoft, color: c.amber }}>{neg.pendientes.length}</span>}
               </button>
             ))}
           </div>
@@ -1092,7 +1178,7 @@ function Finanzas({ user }) {
           )}
           {tab === "negocio" && (
             rl.estado === "ok" ? (
-              <NegocioTab c={c} neg={neg} ventas={rl.ventas} inventario={rl.inventario} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"} desde={perfil?.negocio_desde}
+              <NegocioTab c={c} neg={neg} ventas={rl.ventas} inventario={rl.inventario} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"}
                 onSel={seleccionar} sel={sel} setModal={setModal} acciones={acciones} />
             ) : (
               <div className="card sub">Conecta Revive Lab desde el menú ⋮ del perfil para ver esta sección.</div>
@@ -1486,7 +1572,7 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
                   : <button className="btn danger" onClick={borrar}><Trash2 size={14} /> Eliminar</button>}
               </div>
 
-              {sel.tipo === "venta" && <DetalleVenta c={c} v={item} reparto={ctx.neg.repartoVenta[item.id]} hayFondos={ctx.neg.fondos.length > 0} />}
+              {sel.tipo === "venta" && <DetalleVenta c={c} v={item} neg={ctx.neg} onDecidir={acciones.decidirVentas} />}
               {sel.tipo === "prestamo" && (
                 <Historial c={c} titulo="Abonos" filas={ctx.abonosDe(item.id)} signo={debo ? -1 : 1} onBorrar={(id) => acciones.borrarDe("abonos", id)} />
               )}
@@ -1649,6 +1735,11 @@ function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias }
           Entraron <b style={{ color: c.green, fontWeight: 600 }}>{fmt(x.ingresosMes)}</b>
           {x.reviveMes ? <> (de ventas de Revive Lab {fmt(x.reviveMes)}, con {fmt(x.gananciaReviveMes)} de ganancia)</> : null}; {partes.slice(0, -1).join(", ")}{partes.length > 1 ? " y " : ""}{partes[partes.length - 1]}.
         </div>
+        {x.plataHoy != null && (
+          <button className="stat" onClick={() => setTab("negocio")} style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 12, fontSize: 14, color: c.muted }}>
+            <Scale size={15} /> Tu plata hoy (según tu último cuadre): <b className="stat-v" style={{ fontSize: 15, color: c.ink }}>{fmt(x.plataHoy)}</b>
+          </button>
+        )}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 18 }}>
           <button className="btn" onClick={() => setModal("variable")}><Plus size={15} /> Gasto</button>
           <button className="btn" onClick={() => setModal("ingreso")}><Plus size={15} /> Ingreso</button>
@@ -1977,7 +2068,7 @@ function IngresosTab({ c, ingresos, ventas, mes, pendientes, onRegistrar, onSel,
 }
 
 // ───────────────────────── Negocio (Revive Lab) ─────────────────────────
-function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base, desde, onSel, sel, setModal, acciones }) {
+function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base, onSel, sel, setModal, acciones }) {
   const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
   const ventasMes = ventas.filter((v) => v.fecha.slice(0, 7) === mes);
   const movMes = movimientos.filter((m) => m.fecha.slice(0, 7) === mes);
@@ -1992,6 +2083,10 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
         { l: `Ganancia (${margenDe(sum(ventasMes.map((v) => v.ganancia)), sum(ventasMes.map((v) => v.total)))}%)`, v: fmt(sum(ventasMes.map((v) => v.ganancia))), col: c.green },
         { l: "Libre para ti", v: fmt(neg.personalDe(mes)), col: c.accent },
       ]} />
+
+      {!sinFondos && <CuadreCard c={c} neg={neg} acciones={acciones} />}
+
+      {!sinFondos && neg.pendientes.length > 0 && <VentasPorDecidir c={c} neg={neg} onDecidir={acciones.decidirVentas} onSel={onSel} />}
 
       {sinFondos ? (
         <section className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -2010,7 +2105,8 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
             <div>
               <div className="titulo">Fondos</div>
               <div className="sub" style={{ marginTop: 2 }}>
-                {base === "costo_ganancia" ? `Lo invertido vuelve a ${neg.fondoCosto?.nombre || "reinversión"}; se reparte la ganancia` : `% de ${base === "ganancia" ? "la ganancia" : "la venta completa"}`}{desde ? ` · ventas desde el ${fechaCL(desde)}` : ""}
+                {base === "costo_ganancia" ? `Lo invertido vuelve a ${neg.fondoCosto?.nombre || "reinversión"}; se reparte la ganancia` : `% de ${base === "ganancia" ? "la ganancia" : "la venta completa"}`}
+                {neg.cuadre ? " · saldo según tu cuadre" : " · saldo de las ventas que agregaste"}
               </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -2035,17 +2131,23 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
                   </div>
                   <div style={{ fontSize: 12, color: c.muted, marginTop: 2 }}>
                     {f.personal
-                      ? `Libre para gastar · ${fmt(f.asignadoMes)} en ${mesTxt}`
+                      ? neg.cuadre ? "Tu plata libre: lo que no está apartado para el negocio" : `Libre para gastar · +${fmt(f.asignadoMes)} en ${mesTxt}`
                       : `+${fmt(f.asignadoMes)} en ${mesTxt}${f.usadoMes ? ` · usaste ${fmt(f.usadoMes)}` : ""}`}
                   </div>
                 </div>
               </div>
               <div style={{ textAlign: "right" }}>
-                <div style={{ fontWeight: 700, fontSize: 15, whiteSpace: "nowrap", color: f.personal ? c.green : f.saldo < 0 ? c.red : c.ink }}>{fmt(f.personal ? f.asignado : f.saldo)}</div>
-                <div style={{ fontSize: 11, color: c.muted }}>{f.personal ? "total" : "disponible"}</div>
+                <div style={{ fontWeight: 700, fontSize: 15, whiteSpace: "nowrap", color: f.saldo < 0 ? c.red : f.personal ? c.green : c.ink }}>{f.saldo < 0 ? "−" : ""}{fmt(Math.abs(f.saldo))}</div>
+                <div style={{ fontSize: 11, color: c.muted }}>disponible</div>
               </div>
             </div>
           ))}
+          {neg.sinAsignar != null && (
+            <div className="row" style={{ cursor: "default" }}>
+              <div className="sub">Plata sin fondo asignado (no tienes un fondo marcado como libre para ti)</div>
+              <div style={{ fontWeight: 700, whiteSpace: "nowrap" }}>{fmt(neg.sinAsignar)}</div>
+            </div>
+          )}
         </section>
       )}
 
@@ -2092,7 +2194,8 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{v.detalle}</div>
                 <div style={{ fontSize: 12, color: c.muted }}>
-                  {fechaCL(v.fecha)} · invertiste {fmt(v.costo)} · ganaste {fmt(v.ganancia)} ({margenDe(v.ganancia, v.total)}%){!neg.cuenta(v) ? " · no se reparte" : ""}
+                  {fechaCL(v.fecha)} · invertiste {fmt(v.costo)} · ganaste {fmt(v.ganancia)} ({margenDe(v.ganancia, v.total)}%)
+                  {!sinFondos && <> · <EstadoVentaTxt c={c} e={neg.estadoDe(v)} /></>}
                 </div>
               </div>
             </div>
@@ -2122,7 +2225,10 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
 }
 
 // Detalle completo de una venta: cada producto con lo invertido, piezas del PC o datos de compra del notebook
-function DetalleVenta({ c, v, reparto, hayFondos }) {
+function DetalleVenta({ c, v, neg, onDecidir }) {
+  const hayFondos = neg.fondos.length > 0;
+  const reparto = hayFondos ? neg.repartoDe(v) : null;
+  const e = neg.estadoDe(v);
   const sub = { fontSize: 12, color: c.muted, lineHeight: 1.5 };
   const linea = { display: "flex", justifyContent: "space-between", gap: 8, fontSize: 12, color: c.muted, padding: "2px 0" };
   return (
@@ -2178,12 +2284,133 @@ function DetalleVenta({ c, v, reparto, hayFondos }) {
       )}
 
       <div>
-        <div style={{ fontSize: 12, color: c.muted, marginBottom: 6 }}>Reparto en tus fondos</div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
+          <span style={{ fontSize: 12, color: c.muted }}>{e.estado === "aplicada" ? "Agregado a tus fondos" : "Cuánto iría a cada fondo"}</span>
+          {hayFondos && <EstadoVentaTxt c={c} e={e} />}
+        </div>
         {reparto ? reparto.map((x) => (
-          <div key={x.fondo.id} style={{ ...linea, fontSize: 13, color: c.ink }}><span>{x.fondo.nombre}</span><span style={{ fontWeight: 600 }}>{fmt(x.monto)}</span></div>
-        )) : <div style={sub}>{hayFondos ? "No se reparte (es anterior a la fecha de inicio)." : "Todavía no armas el reparto."}</div>}
+          <div key={x.fondo.id} style={{ ...linea, fontSize: 13, color: c.ink }}><span>{x.fondo.nombre} ({x.fondo.porcentaje}%)</span><span style={{ fontWeight: 600 }}>{fmt(x.monto)}</span></div>
+        )) : <div style={sub}>Todavía no armas el reparto (pestaña Negocio).</div>}
+        {hayFondos && (e.bloqueada ? (
+          <div style={{ ...sub, marginTop: 8 }}>{e.estado === "cuadre" ? "Esta venta ya estaba incluida en la plata que declaraste en tu cuadre." : "Se decidió antes de tu último cuadre, así que ya no se cambia."}</div>
+        ) : (
+          <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+            {e.estado !== "aplicada" && <button className="btn" style={{ padding: "8px 12px" }} onClick={() => onDecidir([v.id], "aplicada")}><Check size={14} /> Agregar a los fondos</button>}
+            {e.estado === "pendiente" && <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => onDecidir([v.id], "omitida")}><X size={14} /> No agregar</button>}
+            {e.estado !== "pendiente" && <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => onDecidir([v.id], null)}><Undo2 size={14} /> Deshacer</button>}
+          </div>
+        ))}
       </div>
     </div>
+  );
+}
+
+function EstadoVentaTxt({ c, e }) {
+  const m = {
+    pendiente: ["Por decidir", c.amber],
+    aplicada: ["En fondos", c.green],
+    omitida: ["No agregada", c.muted],
+    cuadre: ["Incluida en cuadre", c.muted],
+  }[e.estado];
+  return <span style={{ color: m[1], fontWeight: 600, fontSize: 12 }}>{m[0]}</span>;
+}
+
+// Tu plata real: la declaras y la app la reparte en los fondos
+function CuadreCard({ c, neg, acciones }) {
+  const [abierto, setAbierto] = useState(false);
+  const [monto, setMonto] = useState("");
+  const guardar = async (e) => {
+    e.preventDefault();
+    const n = Math.round(Number(monto));
+    if (!Number.isFinite(n) || monto === "") return;
+    if (await acciones.cuadrar(n)) { setMonto(""); setAbierto(false); }
+  };
+  const k = neg.cuadre;
+  const form = (
+    <form onSubmit={guardar} style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 14 }}>
+      <label className="lbl">¿Cuánta plata tienes ahora en total? (efectivo + cuentas)
+        <input type="number" inputMode="numeric" required autoFocus placeholder="Ej. 350000" value={monto} onChange={(e) => setMonto(e.target.value)} />
+      </label>
+      <div className="sub" style={{ fontSize: 12, lineHeight: 1.5 }}>
+        Se reparte por los % de tus fondos. Las ventas que tengas por decidir quedan como "incluidas", porque esa plata ya está en lo que declaras.
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button className="btn"><Check size={14} /> Guardar cuadre</button>
+        {k && <button type="button" className="btn ghost" onClick={() => setAbierto(false)}>Cancelar</button>}
+      </div>
+    </form>
+  );
+  return (
+    <section className="card">
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <Scale size={17} color={c.accent} />
+        <div className="titulo">Tu plata real</div>
+      </div>
+      {!k ? (
+        <>
+          <div className="sub" style={{ marginTop: 6, lineHeight: 1.5 }}>
+            Si lo registrado no calza con lo que tienes (pagos que no anotaste, etc.), declara tu plata de hoy y la app la reparte en tus fondos.
+          </div>
+          {form}
+        </>
+      ) : (
+        <>
+          <div style={{ fontSize: 30, fontWeight: 700, letterSpacing: "-.02em", marginTop: 10, color: neg.plataHoy < 0 ? c.red : c.ink }}>{fmt(neg.plataHoy)}</div>
+          <div className="sub" style={{ lineHeight: 1.6 }}>
+            Cuadraste {fmt(k.monto)} el {fechaCL(isoLocal(new Date(k.created_at)))}. Desde entonces: +{fmt(neg.movimientoDesdeCuadre.entradas)} entró, −{fmt(neg.movimientoDesdeCuadre.salidas)} salió.
+          </div>
+          {abierto ? form : (
+            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+              <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => setAbierto(true)}><Scale size={14} /> Cuadrar de nuevo</button>
+              <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={acciones.deshacerCuadre}><Undo2 size={14} /> Deshacer cuadre</button>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+// Ventas que todavía no decides si agregar a los fondos
+function VentasPorDecidir({ c, neg, onDecidir, onSel }) {
+  const lista = neg.pendientes;
+  return (
+    <section className="card" style={{ padding: 0, overflow: "hidden" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "18px 20px 14px", flexWrap: "wrap" }}>
+        <div>
+          <div className="titulo">Ventas por repartir ({lista.length})</div>
+          <div className="sub" style={{ marginTop: 2 }}>Mira cuánto iría a cada fondo y decide si lo agregas.</div>
+        </div>
+        {lista.length > 1 && (
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => onDecidir(lista.map((v) => v.id), "omitida")}>Ninguna</button>
+            <button className="btn" style={{ padding: "8px 12px" }} onClick={() => onDecidir(lista.map((v) => v.id), "aplicada")}><Check size={14} /> Agregar todas</button>
+          </div>
+        )}
+      </div>
+      {lista.map((v) => (
+        <div key={v.id} style={{ padding: "14px 20px", borderTop: `1px solid ${c.line}` }}>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, cursor: "pointer" }} onClick={() => onSel("venta", v.id)}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{v.detalle}</div>
+              <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(v.fecha)} · ganaste {fmt(v.ganancia)}</div>
+            </div>
+            <div style={{ fontWeight: 700, color: v.dinero < 0 ? c.red : c.green, whiteSpace: "nowrap" }}>{v.dinero < 0 ? "−" : "+"}{fmt(Math.abs(v.dinero))}</div>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 6px", margin: "10px 0" }}>
+            {neg.repartoDe(v).map((x) => (
+              <span key={x.fondo.id} className="pill" style={{ background: x.fondo.personal ? c.greenSoft : c.card2, color: x.fondo.personal ? c.green : c.ink, fontWeight: 500 }}>
+                {x.fondo.nombre}: {fmt(x.monto)}
+              </span>
+            ))}
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="btn" style={{ padding: "7px 12px", fontSize: 13 }} onClick={() => onDecidir([v.id], "aplicada")}><Check size={14} /> Agregar</button>
+            <button className="btn ghost" style={{ padding: "7px 12px", fontSize: 13 }} onClick={() => onDecidir([v.id], "omitida")}><X size={14} /> No agregar</button>
+          </div>
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -2220,7 +2447,7 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
       : FONDOS_SUGERIDOS.map((f) => ({ ...f, porcentaje: String(f.porcentaje) }))
   );
   const [base, setBase] = useState(base0);
-  const [desde, setDesde] = useState(desde0 || "");
+  const desde = desde0 || "";
   const [guardando, setGuardando] = useState(false);
   const pct = (f) => Math.max(0, Math.min(100, Math.round(Number(f.porcentaje)) || 0));
   const total = sum(filas.map(pct));
@@ -2288,12 +2515,7 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
         Suma: {total}% {total === 100 ? "✓" : total < 100 ? `(faltan ${100 - total}%)` : `(sobran ${total - 100}%)`}
       </div>
 
-      <label className="lbl">Contar ventas desde (opcional)
-        <input type="date" value={desde} onChange={(e) => setDesde(e.target.value)} />
-        <span style={{ fontSize: 11 }}>Si la plata de las ventas antiguas ya la gastaste, pon desde cuándo empiezas a repartir. Vacío = todas las ventas.</span>
-      </label>
-
-      <div className="sub" style={{ fontSize: 12, lineHeight: 1.5 }}>Si cambias los porcentajes, el reparto se recalcula para todas las ventas que cuentan.</div>
+      <div className="sub" style={{ fontSize: 12, lineHeight: 1.5 }}>Si cambias los porcentajes, se recalcula lo que ya agregaste. Para partir de cero con tu plata real, usa "Cuadrar" en la pestaña Negocio.</div>
 
       <button className="btn" disabled={!valido || guardando}>{guardando ? <Loader2 size={14} className="spin" /> : <Check size={14} />} Guardar reparto</button>
     </form>
