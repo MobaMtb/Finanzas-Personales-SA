@@ -678,11 +678,21 @@ function Finanzas({ user }) {
 
   // ---- Carga ----
   const fetchAll = useCallback(async () => {
-    const q = (t, col, asc) => supabase.from(t).select("*").order(col, { ascending: asc });
+    // Supabase entrega como máximo 1000 filas por consulta: se piden por páginas hasta traer todo.
+    // "desempate" ordena filas con la misma fecha para que ninguna se repita ni se salte entre páginas.
+    const q = async (t, col, asc, desempate = "id") => {
+      const filas = [];
+      for (let desde = 0; ; desde += 1000) {
+        const { data, error } = await supabase.from(t).select("*").order(col, { ascending: asc }).order(desempate, { ascending: true }).range(desde, desde + 999);
+        if (error) return { data: null, error };
+        filas.push(...data);
+        if (data.length < 1000) return { data: filas, error: null };
+      }
+    };
     const res = await Promise.all([
       supabase.from("profiles").select("*").eq("id", user.id).maybeSingle(),
       q("gastos_fijos", "created_at", true),
-      q("pagos", "mes", false),
+      q("pagos", "mes", false, "gasto_id"),
       q("ingresos", "fecha", false),
       q("prestamos", "fecha", false),
       q("metas", "created_at", true),
@@ -724,7 +734,11 @@ function Finanzas({ user }) {
     }
   }, [revive]);
 
-  useEffect(() => { cargarRevive(); }, [cargarRevive]);
+  useEffect(() => {
+    cargarRevive();
+    const t = setInterval(() => { if (document.visibilityState === "visible") cargarRevive(); }, 120000);
+    return () => clearInterval(t);
+  }, [cargarRevive]);
 
   // ---- Sincronización en vivo (PC <-> celular) ----
   useEffect(() => {
@@ -919,7 +933,12 @@ function Finanzas({ user }) {
     try {
       const mapa = {};
       for (const g of p.gastosFijos) {
-        const fila = { nombre: String(g.nombre || "Gasto"), monto: Math.max(0, Math.round(Number(g.monto) || 0)), frecuencia: FRECUENCIAS.includes(g.frecuencia) ? g.frecuencia : "Mensual" };
+        const mesesPagados = Object.entries(p.estadoPagos || {}).filter(([m, ids]) => esMes(m) && ids?.[g.id]).map(([m]) => m).sort();
+        const fila = {
+          nombre: String(g.nombre || "Gasto"), monto: Math.max(0, Math.round(Number(g.monto) || 0)),
+          frecuencia: FRECUENCIAS.includes(g.frecuencia) ? g.frecuencia : "Mensual",
+          mes_inicio: mesesPagados[0] || mesKey(new Date()),
+        };
         const { data, error } = await supabase.from("gastos_fijos").insert(fila).select("id").single();
         if (error) throw error;
         mapa[g.id] = { id: data.id, fila };
@@ -1346,7 +1365,7 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
     { icon: Download, t: "Exportar a Excel (CSV)", f: acciones.exportar },
     rl.estado === "ok"
       ? { icon: Store, t: "Desconectar Revive Lab", f: acciones.desconectarRevive }
-      : { icon: Link2, t: rl.estado === "codigo" ? "Revive Lab: falta el código" : "Conectar Revive Lab", f: acciones.revive },
+      : { icon: Link2, t: rl.estado === "codigo" ? "Revive Lab: falta el código" : rl.estado === "error" ? "Reconectar Revive Lab" : "Conectar Revive Lab", f: acciones.revive },
     instalable && { icon: Smartphone, t: "Instalar app", f: acciones.instalar },
     { icon: Upload, t: "Importar datos anteriores", f: acciones.importar },
     { icon: LogOut, t: "Cerrar sesión", f: acciones.salir, rojo: true },
