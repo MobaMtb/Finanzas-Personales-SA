@@ -162,10 +162,16 @@ end $$;
 -- NEGOCIO (Revive Lab): reparto de cada venta en fondos con porcentaje
 -- =====================================================================
 
--- Sobre qué se calculan los porcentajes y desde qué fecha se cuentan las ventas
+-- Sobre qué se calculan los porcentajes y desde qué fecha se cuentan las ventas:
+--   total          = % de toda la plata que entra
+--   ganancia       = % solo de la ganancia
+--   costo_ganancia = lo invertido vuelve entero a un fondo (reinversión) y se reparte la ganancia
 alter table public.profiles
-  add column if not exists negocio_base  text not null default 'total' check (negocio_base in ('total', 'ganancia')),
+  add column if not exists negocio_base  text not null default 'total',
   add column if not exists negocio_desde date;
+alter table public.profiles drop constraint if exists profiles_negocio_base_check;
+alter table public.profiles add constraint profiles_negocio_base_check
+  check (negocio_base in ('total', 'ganancia', 'costo_ganancia'));
 
 -- Fondos: Reinversión, Gastos del negocio, Deudas, Ahorro, Para mí...
 -- personal = true: esa parte pasa a tus ingresos personales
@@ -176,6 +182,7 @@ create table if not exists public.negocio_fondos (
   porcentaje  smallint not null default 0 check (porcentaje between 0 and 100),
   personal    boolean not null default false,
   orden       smallint not null default 0,
+  recibe_costo boolean not null default false,  -- en modo costo_ganancia, este fondo recupera lo invertido
   created_at  timestamptz not null default now()
 );
 
@@ -199,6 +206,9 @@ create table if not exists public.negocio_metas (
   fondo_id        bigint references public.negocio_fondos(id) on delete set null,
   created_at      timestamptz not null default now()
 );
+
+-- (por si la tabla ya existía sin esta columna)
+alter table public.negocio_fondos add column if not exists recibe_costo boolean not null default false;
 
 create index if not exists negocio_fondos_user_idx on public.negocio_fondos (user_id);
 create index if not exists negocio_mov_user_idx    on public.negocio_movimientos (user_id, fecha desc);

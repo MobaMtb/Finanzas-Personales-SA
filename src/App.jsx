@@ -15,7 +15,7 @@ import {
   LayoutDashboard, Receipt, TrendingUp, Target, Plus, Trash2, Pencil, Check, X,
   Sun, Moon, Circle, CheckCircle2, ArrowUpRight, ArrowDownLeft, ArrowLeftRight,
   Wallet, LogOut, Upload, ChevronLeft, ChevronRight, MoreVertical, Cloud, CloudOff,
-  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank,
+  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank, Package,
 } from "lucide-react";
 
 // ───────────────────────── Supabase ─────────────────────────
@@ -36,17 +36,53 @@ const reviveDe = (uid) =>
   (clientesRevive[uid] ||= createClient(REVIVE_URL, REVIVE_KEY, {
     auth: { storageKey: "finanzas-revive-" + uid, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
   }));
+// Lee la venta de Revive Lab y la completa con el detalle de cada producto (desde su inventario).
 // Dinero que entró de verdad: en un intercambio con parte de pago puede ser menos que el total (o negativo si pagaste tú)
-const normVenta = (v) =>
-  v && v.id && /^\d{4}-\d{2}-\d{2}/.test(v.fecha || "")
-    ? {
-        id: v.id, fecha: v.fecha.slice(0, 10), total: Number(v.total) || 0, costo: Number(v.costo) || 0, ganancia: Number(v.ganancia) || 0,
-        dinero: v.diferencia != null ? Number(v.diferencia) || 0 : (Number(v.total) || 0) - (Number(v.recibido) || 0),
-        intercambio: v.tipo === "intercambio" || (Number(v.recibido) || 0) > 0,
-        cliente: v.cliente || "", medioPago: v.medioPago || "",
-        detalle: (v.items || []).map((i) => ((i.cantidad || 1) > 1 ? i.cantidad + "× " : "") + i.nombre).join(", ") || "Venta",
-      }
-    : null;
+const num = (x) => Number(x) || 0;
+const componentesDe = (lista, pz) => (lista || []).map((it) => {
+  const p = pz[it.piezaId];
+  const cant = num(it.cantidad) || 1;
+  return { nombre: p?.nombre || "Pieza que ya no está en el inventario", categoria: p?.categoria || "", cantidad: cant, costo: num(p?.precioCosto) * cant };
+});
+const normVenta = (v, inv) => {
+  if (!v || !v.id || !/^\d{4}-\d{2}-\d{2}/.test(v.fecha || "")) return null;
+  const pz = inv.pz;
+  const items = (v.items || []).map((i) => {
+    const cant = num(i.cantidad) || 1;
+    const venta = num(i.precioUnit) * cant, costo = num(i.costoUnit) * cant;
+    const it = { tipo: i.tipo, nombre: i.nombre || "Producto", cantidad: cant, venta, costo, ganancia: venta - costo };
+    if (i.tipo === "pieza") it.categoria = pz[i.refId]?.categoria || "";
+    if (i.tipo === "pc") it.componentes = componentesDe(inv.pcs.find((x) => x.id === i.refId)?.piezas, pz);
+    if (i.tipo === "notebook") {
+      const n = inv.notebooks.find((x) => x.id === i.refId);
+      if (n) it.compra = { compradoEn: n.compradoEn || "", fechaCompra: n.fechaCompra || "", pagado: num(n.costoCompra), otros: num(n.otrosGastos), retirado: num(n.retirado), repuestos: componentesDe(n.piezas, pz) };
+    }
+    return it;
+  });
+  return {
+    id: v.id, fecha: v.fecha.slice(0, 10), total: num(v.total), costo: num(v.costo), ganancia: num(v.ganancia),
+    subtotal: v.subtotal != null ? num(v.subtotal) : num(v.total), ajuste: num(v.ajuste),
+    dinero: v.diferencia != null ? num(v.diferencia) : num(v.total) - num(v.recibido),
+    intercambio: v.tipo === "intercambio" || num(v.recibido) > 0,
+    partePago: (v.partePago || []).map((r) => ({ nombre: r.nombre || "Producto", cantidad: num(r.cantidad) || 1, valor: num(r.valor) })),
+    cliente: v.cliente || "", medioPago: v.medioPago || "", items,
+    detalle: items.map((i) => (i.cantidad > 1 ? i.cantidad + "× " : "") + i.nombre).join(", ") || "Venta",
+  };
+};
+const margenDe = (ganancia, venta) => (venta > 0 ? Math.round((ganancia / venta) * 100) : 0);
+// Plata que tienes invertida en lo que todavía no vendes (las piezas de un PC armado ya salieron del stock)
+const resumenInventario = (inv) => {
+  const costoLista = (lista) => sum(componentesDe(lista, inv.pz).map((x) => x.costo));
+  const piezas = inv.piezas.filter((p) => num(p.stock) > 0);
+  const pcs = inv.pcs.filter((p) => p.estado !== "vendido");
+  const nbs = inv.notebooks.filter((n) => n.estado !== "vendido");
+  const grupos = [
+    { k: "piezas", l: "Piezas sueltas", n: sum(piezas.map((p) => num(p.stock))), costo: sum(piezas.map((p) => num(p.stock) * num(p.precioCosto))), venta: sum(piezas.map((p) => num(p.stock) * num(p.precioVenta))), sinPrecio: piezas.filter((p) => !num(p.precioVenta)).length },
+    { k: "pcs", l: "PCs armados", n: pcs.length, costo: sum(pcs.map((p) => costoLista(p.piezas))), venta: sum(pcs.map((p) => num(p.precioVenta))), sinPrecio: pcs.filter((p) => !num(p.precioVenta)).length },
+    { k: "notebooks", l: "Notebooks", n: nbs.length, costo: sum(nbs.map((n) => num(n.costoCompra) + num(n.otrosGastos) + costoLista(n.piezas) - num(n.retirado))), venta: sum(nbs.map((n) => num(n.precioVenta))), sinPrecio: nbs.filter((n) => !num(n.precioVenta)).length },
+  ];
+  return { grupos, costo: sum(grupos.map((g) => g.costo)), venta: sum(grupos.map((g) => g.venta)), sinPrecio: sum(grupos.map((g) => g.sinPrecio)) };
+};
 const traducirRevive = (m = "") =>
   /invalid login credentials/i.test(m) ? "Correo o contraseña de Revive Lab incorrectos."
   : /invalid totp|invalid code|expired/i.test(m) ? "Código incorrecto o vencido. Escribe el que aparece ahora."
@@ -76,12 +112,21 @@ function calcularNegocio({ ventas, fondos, movimientos, base, desde, mes }) {
   const fs = [...fondos].sort((a, b) => a.orden - b.orden || a.id - b.id);
   const cuenta = (v) => !desde || v.fecha >= desde;
   const baseDe = (v) => (base === "ganancia" ? v.ganancia : v.dinero);
+  // Modo costo_ganancia: lo invertido vuelve entero a un fondo y solo se reparte la ganancia
+  let iCosto = fs.findIndex((f) => f.recibe_costo);
+  if (iCosto < 0) iCosto = fs.findIndex((f) => !f.personal);
+  if (iCosto < 0) iCosto = 0;
   const asignado = {}, asignadoMes = {}, usado = {}, usadoMes = {};
   fs.forEach((f) => { asignado[f.id] = 0; asignadoMes[f.id] = 0; usado[f.id] = 0; usadoMes[f.id] = 0; });
   const repartoVenta = {};
   const personalPorMes = {};
   for (const v of ventas.filter(cuenta)) {
-    const r = repartir(baseDe(v), fs);
+    let r;
+    if (base === "costo_ganancia") {
+      const costoParte = v.dinero > 0 ? Math.min(v.costo, v.dinero) : v.dinero;
+      r = repartir(v.dinero - costoParte, fs);
+      if (fs.length) r[iCosto] += costoParte;
+    } else r = repartir(baseDe(v), fs);
     const m = v.fecha.slice(0, 7);
     repartoVenta[v.id] = fs.map((f, i) => ({ fondo: f, monto: r[i] }));
     fs.forEach((f, i) => {
@@ -106,6 +151,7 @@ function calcularNegocio({ ventas, fondos, movimientos, base, desde, mes }) {
     pctPersonal: sum(fs.filter((f) => f.personal).map((f) => f.porcentaje)),
     saldoDe: (id) => filas.find((f) => f.id === id)?.saldo ?? 0,
     nombreDe: (id) => filas.find((f) => f.id === id)?.nombre || "—",
+    fondoCosto: base === "costo_ganancia" && fs.length ? fs[iCosto] : null,
   };
 }
 
@@ -321,15 +367,12 @@ const DETALLE = {
       ["Avance", Math.round((juntado / m.monto_objetivo) * 100) + "%"],
     ];
   },
-  venta: (v, ctx) => [
-    ...(ctx.neg.repartoVenta[v.id]
-      ? ctx.neg.repartoVenta[v.id].map((x) => [`${x.fondo.nombre} (${x.fondo.porcentaje}%)`, fmt(x.monto)])
-      : [["Reparto", ctx.neg.fondos.length ? "No se reparte (antes de la fecha de inicio)" : "Sin reparto configurado"]]),
+  venta: (v) => [
     ["Fecha", fechaCL(v.fecha)],
     ["Total venta", fmt(v.total)],
+    ["Invertido (costo)", fmt(v.costo)],
+    ["Ganancia", fmt(v.ganancia) + " (" + margenDe(v.ganancia, v.total) + "%)"],
     [v.dinero < 0 ? "Dinero que pagaste" : "Dinero recibido", fmt(Math.abs(v.dinero))],
-    ["Costo", fmt(v.costo)],
-    ["Ganancia", fmt(v.ganancia)],
     ["Medio de pago", v.medioPago || "—"],
     ["Cliente", v.cliente || "—"],
     ["Tipo", v.intercambio ? "Con parte de pago" : "Venta"],
@@ -397,7 +440,7 @@ function exportarCSV(d, ventas = [], neg = null) {
       const debo = p?.tipo === "debo";
       return [a.fecha, debo ? "Abono que pagué" : "Abono que me pagaron", p?.a_quien || "", "", debo ? -a.monto : a.monto];
     }),
-    ...ventas.map((v) => [v.fecha, "Venta Revive Lab", v.detalle, "Total " + v.total + " · ganancia " + v.ganancia, v.dinero]),
+    ...ventas.map((v) => [v.fecha, "Venta Revive Lab", v.detalle, `Total ${v.total} · invertido ${v.costo} · ganancia ${v.ganancia}`, v.dinero]),
     ...d.negMov.map((m) => [m.fecha, "Negocio: uso de fondo", m.descripcion, neg ? neg.nombreDe(m.fondo_id) : "", -m.monto]),
   ].sort((a, b) => a[0].localeCompare(b[0]));
   const esc = (v) => {
@@ -668,11 +711,14 @@ function Finanzas({ user }) {
       const email = session.user.email;
       const { data: aal } = await revive.auth.mfa.getAuthenticatorAssuranceLevel();
       if (aal?.nextLevel === "aal2" && aal.currentLevel !== "aal2") { setRl({ estado: "codigo", ventas: [], email, error: "" }); return; }
-      const { data, error } = await revive.from("app_data").select("value").eq("user_id", session.user.id).eq("key", "ventas").maybeSingle();
+      const { data, error } = await revive.from("app_data").select("key,value").eq("user_id", session.user.id).in("key", ["ventas", "piezas", "pcs", "notebooks"]);
       if (error) throw error;
-      let arr = [];
-      try { arr = JSON.parse(data?.value || "[]"); } catch { arr = []; }
-      setRl({ estado: "ok", email, error: "", ventas: (Array.isArray(arr) ? arr : []).map(normVenta).filter(Boolean) });
+      const leer = (k) => {
+        try { const a = JSON.parse((data || []).find((r) => r.key === k)?.value || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
+      };
+      const inv = { piezas: leer("piezas"), pcs: leer("pcs"), notebooks: leer("notebooks") };
+      inv.pz = Object.fromEntries(inv.piezas.map((x) => [x.id, x]));
+      setRl({ estado: "ok", email, error: "", ventas: leer("ventas").map((v) => normVenta(v, inv)).filter(Boolean), inventario: resumenInventario(inv) });
     } catch (e) {
       setRl((r) => ({ ...r, estado: "error", error: traducirRevive(e?.message || String(e)) }));
     }
@@ -842,7 +888,7 @@ function Finanzas({ user }) {
         if (error) return { error };
       }
       for (const [i, f] of filas.entries()) {
-        const fila = { nombre: f.nombre, porcentaje: f.porcentaje, personal: f.personal, orden: i };
+        const fila = { nombre: f.nombre, porcentaje: f.porcentaje, personal: f.personal, recibe_costo: !!f.recibe_costo, orden: i };
         const { error } = f.id
           ? await supabase.from("negocio_fondos").update(fila).eq("id", f.id)
           : await supabase.from("negocio_fondos").insert(fila);
@@ -1019,7 +1065,7 @@ function Finanzas({ user }) {
           )}
           {tab === "negocio" && (
             rl.estado === "ok" ? (
-              <NegocioTab c={c} neg={neg} ventas={rl.ventas} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"} desde={perfil?.negocio_desde}
+              <NegocioTab c={c} neg={neg} ventas={rl.ventas} inventario={rl.inventario} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"} desde={perfil?.negocio_desde}
                 onSel={seleccionar} sel={sel} setModal={setModal} acciones={acciones} />
             ) : (
               <div className="card sub">Conecta Revive Lab desde el menú ⋮ del perfil para ver esta sección.</div>
@@ -1413,6 +1459,7 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
                   : <button className="btn danger" onClick={borrar}><Trash2 size={14} /> Eliminar</button>}
               </div>
 
+              {sel.tipo === "venta" && <DetalleVenta c={c} v={item} reparto={ctx.neg.repartoVenta[item.id]} hayFondos={ctx.neg.fondos.length > 0} />}
               {sel.tipo === "prestamo" && (
                 <Historial c={c} titulo="Abonos" filas={ctx.abonosDe(item.id)} signo={debo ? -1 : 1} onBorrar={(id) => acciones.borrarDe("abonos", id)} />
               )}
@@ -1898,7 +1945,7 @@ function IngresosTab({ c, ingresos, parteRevive, onNegocio, mes, pendientes, onR
 }
 
 // ───────────────────────── Negocio (Revive Lab) ─────────────────────────
-function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSel, sel, setModal, acciones }) {
+function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base, desde, onSel, sel, setModal, acciones }) {
   const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
   const ventasMes = ventas.filter((v) => v.fecha.slice(0, 7) === mes);
   const movMes = movimientos.filter((m) => m.fecha.slice(0, 7) === mes);
@@ -1908,8 +1955,9 @@ function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSe
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <Cifras c={c} items={[
-        { l: "Ventas de " + mesTxt, v: fmt(sum(ventasMes.map((v) => v.dinero))) },
-        { l: "Ganancia", v: fmt(sum(ventasMes.map((v) => v.ganancia))), col: c.green },
+        { l: "Vendiste en " + mesTxt, v: fmt(sum(ventasMes.map((v) => v.total))) },
+        { l: "Invertido en lo vendido", v: fmt(sum(ventasMes.map((v) => v.costo))) },
+        { l: `Ganancia (${margenDe(sum(ventasMes.map((v) => v.ganancia)), sum(ventasMes.map((v) => v.total)))}%)`, v: fmt(sum(ventasMes.map((v) => v.ganancia))), col: c.green },
         { l: "Para ti", v: fmt(neg.personalDe(mes)), col: c.accent },
       ]} />
 
@@ -1930,7 +1978,7 @@ function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSe
             <div>
               <div className="titulo">Fondos</div>
               <div className="sub" style={{ marginTop: 2 }}>
-                % de {base === "ganancia" ? "la ganancia" : "la venta completa"}{desde ? ` · ventas desde el ${fechaCL(desde)}` : ""}
+                {base === "costo_ganancia" ? `Lo invertido vuelve a ${neg.fondoCosto?.nombre || "reinversión"}; se reparte la ganancia` : `% de ${base === "ganancia" ? "la ganancia" : "la venta completa"}`}{desde ? ` · ventas desde el ${fechaCL(desde)}` : ""}
               </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -1951,7 +1999,7 @@ function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSe
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    {f.nombre} <span className="pill" style={{ background: c.card2, color: c.muted }}>{f.porcentaje}%</span>
+                    {f.nombre} <span className="pill" style={{ background: c.card2, color: c.muted }}>{f.porcentaje}%{neg.fondoCosto?.id === f.id ? " + costo" : ""}</span>
                   </div>
                   <div style={{ fontSize: 12, color: c.muted, marginTop: 2 }}>
                     {f.personal
@@ -1968,6 +2016,8 @@ function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSe
           ))}
         </section>
       )}
+
+      {inventario && <Inventario c={c} inv={inventario} />}
 
       {/* Metas del negocio */}
       <section className="card">
@@ -2010,7 +2060,7 @@ function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSe
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{v.detalle}</div>
                 <div style={{ fontSize: 12, color: c.muted }}>
-                  {fechaCL(v.fecha)} · ganancia {fmt(v.ganancia)}{!neg.cuenta(v) ? " · no se reparte" : ""}
+                  {fechaCL(v.fecha)} · invertiste {fmt(v.costo)} · ganaste {fmt(v.ganancia)} ({margenDe(v.ganancia, v.total)}%){!neg.cuenta(v) ? " · no se reparte" : ""}
                 </div>
               </div>
             </div>
@@ -2039,10 +2089,102 @@ function NegocioTab({ c, neg, ventas, metas, movimientos, mes, base, desde, onSe
   );
 }
 
+// Detalle completo de una venta: cada producto con lo invertido, piezas del PC o datos de compra del notebook
+function DetalleVenta({ c, v, reparto, hayFondos }) {
+  const sub = { fontSize: 12, color: c.muted, lineHeight: 1.5 };
+  const linea = { display: "flex", justifyContent: "space-between", gap: 8, fontSize: 12, color: c.muted, padding: "2px 0" };
+  return (
+    <div style={{ marginTop: 22, display: "flex", flexDirection: "column", gap: 18 }}>
+      <div>
+        <div style={{ fontSize: 12, color: c.muted, marginBottom: 8 }}>Productos</div>
+        {v.items.map((it, k) => (
+          <div key={k} style={{ padding: "10px 0", borderTop: `1px solid ${c.line}` }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 14, fontWeight: 600 }}>
+              <span style={{ minWidth: 0 }}>{it.cantidad > 1 ? it.cantidad + "× " : ""}{it.nombre}</span>
+              <span style={{ whiteSpace: "nowrap" }}>{fmt(it.venta)}</span>
+            </div>
+            <div style={sub}>
+              {[it.tipo === "pc" ? "PC armado" : it.tipo === "notebook" ? "Notebook" : it.categoria || "Pieza",
+                "invertiste " + fmt(it.costo), "ganaste " + fmt(it.ganancia) + " (" + margenDe(it.ganancia, it.venta) + "%)"].join(" · ")}
+            </div>
+            {it.componentes?.length > 0 && (
+              <div style={{ marginTop: 6, paddingLeft: 10, borderLeft: `2px solid ${c.line}` }}>
+                {it.componentes.map((p, j) => (
+                  <div key={j} style={linea}><span>{p.cantidad > 1 ? p.cantidad + "× " : ""}{p.nombre}{p.categoria ? ` (${p.categoria})` : ""}</span><span style={{ whiteSpace: "nowrap" }}>{fmt(p.costo)}</span></div>
+                ))}
+                {sum(it.componentes.map((p) => p.costo)) !== it.costo && (
+                  <div style={{ fontSize: 11, color: c.muted, marginTop: 4 }}>Costo de cada pieza según tu inventario hoy; el costo de la venta quedó fijado el día que vendiste.</div>
+                )}
+              </div>
+            )}
+            {it.compra && (
+              <div style={{ marginTop: 6, paddingLeft: 10, borderLeft: `2px solid ${c.line}` }}>
+                <div style={linea}><span>Lo compraste{it.compra.compradoEn ? " en " + it.compra.compradoEn : ""}{it.compra.fechaCompra ? " el " + fechaCL(it.compra.fechaCompra) : ""}</span><span>{fmt(it.compra.pagado)}</span></div>
+                {it.compra.otros > 0 && <div style={linea}><span>Otros gastos</span><span>{fmt(it.compra.otros)}</span></div>}
+                {it.compra.repuestos.map((p, j) => (
+                  <div key={j} style={linea}><span>Repuesto: {p.nombre}</span><span>{fmt(p.costo)}</span></div>
+                ))}
+                {it.compra.retirado > 0 && <div style={linea}><span>Piezas que le sacaste al inventario</span><span>−{fmt(it.compra.retirado)}</span></div>}
+              </div>
+            )}
+          </div>
+        ))}
+        {v.ajuste !== 0 && (
+          <div style={{ ...linea, fontSize: 13, borderTop: `1px solid ${c.line}`, paddingTop: 8 }}>
+            <span>{v.ajuste < 0 ? "Descuento" : "Recargo"} (precio lista {fmt(v.subtotal)})</span><span>{v.ajuste < 0 ? "−" : "+"}{fmt(Math.abs(v.ajuste))}</span>
+          </div>
+        )}
+      </div>
+
+      {v.partePago.length > 0 && (
+        <div>
+          <div style={{ fontSize: 12, color: c.muted, marginBottom: 6 }}>Recibiste como parte de pago</div>
+          {v.partePago.map((r, j) => (
+            <div key={j} style={{ ...linea, fontSize: 13 }}><span>{r.cantidad > 1 ? r.cantidad + "× " : ""}{r.nombre}</span><span>{fmt(r.valor)}</span></div>
+          ))}
+        </div>
+      )}
+
+      <div>
+        <div style={{ fontSize: 12, color: c.muted, marginBottom: 6 }}>Reparto en tus fondos</div>
+        {reparto ? reparto.map((x) => (
+          <div key={x.fondo.id} style={{ ...linea, fontSize: 13, color: c.ink }}><span>{x.fondo.nombre}</span><span style={{ fontWeight: 600 }}>{fmt(x.monto)}</span></div>
+        )) : <div style={sub}>{hayFondos ? "No se reparte (es anterior a la fecha de inicio)." : "Todavía no armas el reparto."}</div>}
+      </div>
+    </div>
+  );
+}
+
+function Inventario({ c, inv }) {
+  const ganancia = inv.venta - inv.costo;
+  return (
+    <section className="card">
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
+        <Package size={17} color={c.accent} />
+        <div className="titulo">Plata invertida en inventario</div>
+      </div>
+      <div className="sub" style={{ marginBottom: 14 }}>Lo que te costó todo lo que todavía no vendes.</div>
+      <div style={{ fontSize: 30, fontWeight: 700, letterSpacing: "-.02em" }}>{fmt(inv.costo)}</div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 14 }}>
+        {inv.grupos.map((g) => (
+          <div key={g.k} style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 14 }}>
+            <span>{g.l} <span style={{ color: c.muted }}>({g.n})</span></span>
+            <span style={{ fontWeight: 600 }}>{fmt(g.costo)}</span>
+          </div>
+        ))}
+      </div>
+      <div className="sub" style={{ marginTop: 14, lineHeight: 1.5, paddingTop: 12, borderTop: `1px solid ${c.line}` }}>
+        Si vendes todo a tus precios: {fmt(inv.venta)}, o sea {fmt(ganancia)} de ganancia.
+        {inv.sinPrecio > 0 && ` Ojo: ${inv.sinPrecio} producto${inv.sinPrecio > 1 ? "s" : ""} sin precio de venta, no están en esa cuenta.`}
+      </div>
+    </section>
+  );
+}
+
 function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
   const [filas, setFilas] = useState(() =>
     fondos.length
-      ? fondos.map((f) => ({ id: f.id, nombre: f.nombre, porcentaje: String(f.porcentaje), personal: f.personal, usado: f.usado }))
+      ? fondos.map((f) => ({ id: f.id, nombre: f.nombre, porcentaje: String(f.porcentaje), personal: f.personal, recibe_costo: f.recibe_costo, usado: f.usado }))
       : FONDOS_SUGERIDOS.map((f) => ({ ...f, porcentaje: String(f.porcentaje) }))
   );
   const [base, setBase] = useState(base0);
@@ -2051,6 +2193,8 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
   const pct = (f) => Math.max(0, Math.min(100, Math.round(Number(f.porcentaje)) || 0));
   const total = sum(filas.map(pct));
   const valido = total === 100 && filas.length > 0 && filas.every((f) => f.nombre.trim());
+  // Fondo que recupera lo invertido (modo costo_ganancia): el marcado, o el primero que no sea personal
+  const iCosto = Math.max(0, filas.findIndex((f) => f.recibe_costo) >= 0 ? filas.findIndex((f) => f.recibe_costo) : filas.findIndex((f) => !f.personal));
   const cambiar = (i, cambios) => setFilas((fs) => fs.map((f, k) => (k === i ? { ...f, ...cambios } : f)));
   const quitar = (i) => {
     const f = filas[i];
@@ -2063,7 +2207,7 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
     setGuardando(true);
     const ids = new Set(filas.filter((f) => f.id).map((f) => f.id));
     await onGuardar({
-      filas: filas.map((f) => ({ id: f.id, nombre: f.nombre.trim(), porcentaje: pct(f), personal: !!f.personal })),
+      filas: filas.map((f, i) => ({ id: f.id, nombre: f.nombre.trim(), porcentaje: pct(f), personal: !!f.personal, recibe_costo: base === "costo_ganancia" ? i === iCosto : !!f.recibe_costo })),
       borrados: fondos.filter((f) => !ids.has(f.id)).map((f) => f.id),
       base, desde,
     });
@@ -2075,9 +2219,13 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
       <label className="lbl">Los porcentajes se sacan de
         <select value={base} onChange={(e) => setBase(e.target.value)}>
           <option value="total">La venta completa</option>
+          <option value="costo_ganancia">Recuperar lo invertido + repartir la ganancia</option>
           <option value="ganancia">Solo la ganancia</option>
         </select>
-        <span style={{ fontSize: 11 }}>{base === "total" ? "Se reparte toda la plata que entra por cada venta." : "Se reparte solo lo que ganas; lo que costó el producto no entra al reparto."}</span>
+        <span style={{ fontSize: 11 }}>{
+          base === "total" ? "Se reparte toda la plata que entra por cada venta."
+          : base === "costo_ganancia" ? "Lo que te costó el producto vuelve entero al fondo que marques; los % se aplican a la ganancia."
+          : "Se reparte solo lo que ganas; lo que costó el producto queda fuera del reparto."}</span>
       </label>
 
       {filas.map((f, i) => (
@@ -2093,6 +2241,12 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
           <label className="chk" style={{ fontSize: 13, color: c.muted }}>
             <input type="checkbox" checked={!!f.personal} onChange={(e) => cambiar(i, { personal: e.target.checked })} /> Esta parte pasa a mis ingresos personales
           </label>
+          {base === "costo_ganancia" && (
+            <label className="chk" style={{ fontSize: 13, color: c.muted }}>
+              <input type="radio" name="recibe_costo" checked={i === iCosto} onChange={() => setFilas((fs) => fs.map((x, k) => ({ ...x, recibe_costo: k === i })))}
+                style={{ width: 18, height: 18, margin: 0, accentColor: c.accent }} /> Aquí vuelve lo invertido
+            </label>
+          )}
         </div>
       ))}
 
