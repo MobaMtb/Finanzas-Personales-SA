@@ -1,9 +1,12 @@
 // =====================================================================
-// FINANZAS PERSONALES — v2 (Supabase + perfil individual)
+// FINANZAS PERSONALES — v3
+// Novedades: gastos del día a día con categorías y presupuesto, préstamos
+// en ambos sentidos con abonos, historial de aportes a metas, gastos fijos
+// con mes de pago y vencimiento, ingresos recurrentes, búsqueda,
+// exportar a Excel (CSV) e instalable como app (PWA).
+//
+// IMPORTANTE: antes de subir esta versión, corre migracion_v3.sql en Supabase.
 // Requiere:  npm i @supabase/supabase-js recharts lucide-react
-// Variables en .env (raíz del proyecto Vite):
-//   VITE_SUPABASE_URL=https://xxxx.supabase.co
-//   VITE_SUPABASE_ANON_KEY=eyJ...
 // =====================================================================
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
@@ -12,15 +15,29 @@ import {
   LayoutDashboard, Receipt, TrendingUp, Target, Plus, Trash2, Pencil, Check, X,
   Sun, Moon, Circle, CheckCircle2, ArrowUpRight, ArrowDownLeft, ArrowLeftRight,
   Wallet, LogOut, Upload, ChevronLeft, ChevronRight, MoreVertical, Cloud, CloudOff,
-  Loader2, Copy,
+  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus,
 } from "lucide-react";
 
 // ───────────────────────── Supabase ─────────────────────────
 // La anon key es pública por diseño (los datos los protege el RLS de Supabase).
-// Si Netlify tiene las variables VITE_*, se usan esas; si no, estas por defecto.
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || "https://rosyujphrgnqbtzezkct.supabase.co";
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJvc3l1anBocmducWJ0emV6a2N0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ5MzMwNDEsImV4cCI6MjExMDUwOTA0MX0.-ZdnqQDN04I97cVLrKUtGyNM_ZhbQ7GL0G2XuJk-cAk";
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+// ───────────────────────── PWA (instalar como app) ─────────────────────────
+// sw.js y manifest.webmanifest van en la carpeta public/ del proyecto.
+let promptInstalar = null;
+if (typeof window !== "undefined") {
+  if ("serviceWorker" in navigator && import.meta.env.PROD) {
+    window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+  }
+  // Chrome/Android avisa que la app se puede instalar; guardamos el aviso para el botón "Instalar app"
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    promptInstalar = e;
+    window.dispatchEvent(new Event("pwa-instalable"));
+  });
+}
 
 // ───────────────────────── Utilidades ─────────────────────────
 const fmt = (n) =>
@@ -32,37 +49,118 @@ const fmtShort = (n) => {
 };
 const MESES_ABBR = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
 
-// Fecha LOCAL (la versión anterior usaba UTC y después de las 21:00 en Chile marcaba el día siguiente)
-const todayISO = () => {
-  const d = new Date();
-  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-};
+// Fechas en hora LOCAL (con UTC, después de las 21:00 en Chile marcaba el día siguiente)
+const isoLocal = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+const todayISO = () => isoLocal(new Date());
 const mesKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+const esMes = (k) => /^\d{4}-\d{2}$/.test(k || "");
 const addMes = (key, delta) => {
   const [y, m] = key.split("-").map(Number);
   return mesKey(new Date(y, m - 1 + delta, 1));
 };
+const mesesEntre = (a, b) => {
+  const [ya, ma] = a.split("-").map(Number);
+  const [yb, mb] = b.split("-").map(Number);
+  return (yb - ya) * 12 + (mb - ma);
+};
+const diasDelMes = (key) => {
+  const [y, m] = key.split("-").map(Number);
+  return new Date(y, m, 0).getDate();
+};
 const mesLabel = (key) => {
+  if (!esMes(key)) return "—";
   const [y, m] = key.split("-").map(Number);
   const s = new Date(y, m - 1, 1).toLocaleDateString("es-CL", { month: "long", year: "numeric" });
   return s.charAt(0).toUpperCase() + s.slice(1);
 };
 const fechaCL = (iso) => (iso ? iso.slice(0, 10).split("-").reverse().join("-") : "—");
 const sum = (arr) => arr.reduce((s, n) => s + (Number(n) || 0), 0);
+// Para buscar sin importar tildes ni mayúsculas
+const norm = (s) => (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().trim();
 
+const traducirError = (m = "") =>
+  /schema cache|does not exist/i.test(m) ? "Falta correr migracion_v3.sql en Supabase."
+  : /duplicate key/i.test(m) ? "Ya existe uno con ese nombre."
+  : /check constraint/i.test(m) ? "Algún valor no es válido."
+  : /failed to fetch|networkerror/i.test(m) ? "Sin conexión. Revisa internet."
+  : m;
+
+// ───────────────────────── Gastos fijos: cuándo toca pagar ─────────────────────────
 const FRECUENCIAS = ["Semanal", "Quincenal", "Mensual", "Bimestral", "Trimestral", "Semestral", "Anual", "Única vez"];
 // Cuánto pesa cada frecuencia en un mes (Semanal = 52 semanas / 12 meses)
 const FACTOR = { Semanal: 52 / 12, Quincenal: 2, Mensual: 1, Bimestral: 1 / 2, Trimestral: 1 / 3, Semestral: 1 / 6, Anual: 1 / 12, "Única vez": 1 };
+// Cada cuántos meses se paga (Semanal y Quincenal se pagan todos los meses)
+const PERIODO = { Mensual: 1, Bimestral: 2, Trimestral: 3, Semestral: 6, Anual: 12 };
 const mensual = (g) => Math.round((Number(g.monto) || 0) * (FACTOR[g.frecuencia] ?? 1));
 
+// ¿Toca pagar el gasto g en el mes "key"?
+const tocaEnMes = (g, key) => {
+  const dif = mesesEntre(g.mes_inicio || key, key);
+  if (dif < 0) return false;
+  if (g.frecuencia === "Única vez") return dif === 0;
+  const p = PERIODO[g.frecuencia];
+  return p ? dif % p === 0 : true;
+};
+// Cuánto se paga ese mes: Semanal/Quincenal se suman; el resto es el monto completo, solo cuando toca
+const montoMes = (g, key) => {
+  if (!tocaEnMes(g, key)) return 0;
+  return PERIODO[g.frecuencia] || g.frecuencia === "Única vez" ? Number(g.monto) || 0 : mensual(g);
+};
+// Primer mes (desde "key" en adelante) en que toca pagar
+const proximoMes = (g, key) => {
+  const ini = g.mes_inicio || key;
+  const dif = mesesEntre(ini, key);
+  if (dif <= 0) return ini;
+  if (g.frecuencia === "Única vez") return null;
+  const p = PERIODO[g.frecuencia] || 1;
+  return addMes(ini, Math.ceil(dif / p) * p);
+};
+// pagado | atrasado | pendiente | no-toca
+const estadoGasto = (g, key, pagosMes) => {
+  if (pagosMes.has(g.id)) return "pagado";
+  if (!tocaEnMes(g, key)) return "no-toca";
+  const hoy = mesKey(new Date());
+  if (key < hoy) return "atrasado";
+  if (key === hoy && g.dia_pago && new Date().getDate() > Math.min(g.dia_pago, diasDelMes(key))) return "atrasado";
+  return "pendiente";
+};
+const ESTADO_TXT = { pagado: "Pagado", atrasado: "Atrasado", pendiente: "Pendiente", "no-toca": "No toca" };
+const ordenGastos = (mes, pagosMes) => (a, b) => {
+  const r = { atrasado: 0, pendiente: 1, pagado: 2, "no-toca": 3 };
+  return r[estadoGasto(a, mes, pagosMes)] - r[estadoGasto(b, mes, pagosMes)] || (a.dia_pago || 99) - (b.dia_pago || 99);
+};
+const ayudaFrecuencia = (v) => {
+  const desde = esMes(v.mes_inicio) ? mesLabel(v.mes_inicio).toLowerCase() : "el mes que elijas";
+  if (v.frecuencia === "Única vez") return `Se cuenta solo en ${desde}.`;
+  if (PERIODO[v.frecuencia] > 1) return `Se cuenta completo cada ${PERIODO[v.frecuencia]} meses, partiendo en ${desde}.`;
+  return `Se cuenta todos los meses desde ${desde}: ${fmt(mensual(v))} al mes.`;
+};
+
+// Mismo día del mes, pero en otro mes (para repetir ingresos recurrentes)
+const mismaFecha = (fecha, key) => key + "-" + String(Math.min(Number(fecha.slice(8, 10)) || 1, diasDelMes(key))).padStart(2, "0");
+
+const SUGERIDAS = ["Comida", "Transporte", "Salidas", "Compras", "Salud", "Otros"];
+
 // ───────────────────────── Formularios (crear / editar) ─────────────────────────
+// Tipos de campo: text, number, date, month, select, check, cat (categoría)
 const FORMS = {
+  variable: {
+    tabla: "gastos",
+    campos: [
+      { k: "monto", l: "Monto", t: "number", req: true },
+      { k: "categoria_id", l: "Categoría", t: "cat" },
+      { k: "descripcion", l: "Detalle", t: "text", ph: "Ej. almuerzo, bencina, Uber" },
+      { k: "fecha", l: "Fecha", t: "date", def: todayISO },
+    ],
+  },
   gasto: {
     tabla: "gastos_fijos",
     campos: [
       { k: "nombre", l: "Nombre", t: "text", req: true, ph: "Ej. Arriendo" },
       { k: "monto", l: "Monto por pago", t: "number", req: true },
       { k: "frecuencia", l: "Frecuencia", t: "select", op: FRECUENCIAS, def: "Mensual" },
+      { k: "mes_inicio", l: "Mes del primer pago", t: "month", def: (x) => x?.mes || mesKey(new Date()) },
+      { k: "dia_pago", l: "Día de vencimiento (opcional)", t: "number", opc: true, min: 1, max: 31, ph: "Ej. 5" },
     ],
   },
   ingreso: {
@@ -71,12 +169,14 @@ const FORMS = {
       { k: "monto", l: "Monto", t: "number", req: true },
       { k: "descripcion", l: "Origen", t: "text", ph: "Ej. pega, negocio, mesada" },
       { k: "fecha", l: "Fecha", t: "date", def: todayISO },
+      { k: "recurrente", l: "Se repite todos los meses", t: "check", def: false },
     ],
   },
   prestamo: {
     tabla: "prestamos",
     campos: [
-      { k: "a_quien", l: "¿A quién?", t: "text", req: true, ph: "Ej. Benja" },
+      { k: "tipo", l: "Tipo", t: "select", def: "preste", op: [{ v: "preste", l: "Yo presté (me deben)" }, { v: "debo", l: "Me prestaron (yo debo)" }] },
+      { k: "a_quien", l: "Persona", t: "text", req: true, ph: "Ej. Benja" },
       { k: "monto", l: "Monto", t: "number", req: true },
       { k: "fecha", l: "Fecha", t: "date", def: todayISO },
     ],
@@ -86,38 +186,58 @@ const FORMS = {
     campos: [
       { k: "nombre", l: "Nombre", t: "text", req: true, ph: "Ej. Vacaciones" },
       { k: "monto_objetivo", l: "Monto objetivo", t: "number", req: true },
-      { k: "monto_actual", l: "Ahorrado", t: "number", soloEditar: true, def: 0 },
+      { k: "monto_actual", l: "Ahorrado (ajuste manual)", t: "number", soloEditar: true, def: 0 },
     ],
   },
 };
-const ETIQUETA = { gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
+const ETIQUETA = { variable: "Gasto", gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
+const TITULO_MODAL = { variable: "Nuevo gasto", gasto: "Nuevo gasto fijo", ingreso: "Nuevo ingreso", prestamo: "Nuevo préstamo", meta: "Nueva meta" };
 const TITULO = {
+  variable: (x, ctx) => x.descripcion || ctx.nomCat(x.categoria_id),
   gasto: (x) => x.nombre,
   ingreso: (x) => x.descripcion || "Ingreso",
   prestamo: (x) => x.a_quien,
   meta: (x) => x.nombre,
 };
 const DETALLE = {
-  gasto: (g, ctx) => [
-    ["Monto por pago", fmt(g.monto)],
-    ["Frecuencia", g.frecuencia],
-    ["Equiv. mensual", fmt(mensual(g))],
-    ["Estado " + ctx.mesCorto, ctx.pagosMes.has(g.id) ? "Pagado" : "Pendiente"],
-    ["Creado", fechaCL(g.created_at)],
+  variable: (g, ctx) => [
+    ["Monto", "−" + fmt(g.monto)],
+    ["Fecha", fechaCL(g.fecha)],
+    ["Categoría", ctx.nomCat(g.categoria_id)],
+    ["Detalle", g.descripcion || "—"],
   ],
+  gasto: (g, ctx) => {
+    const prox = proximoMes(g, ctx.mes);
+    return [
+      ["Monto por pago", fmt(g.monto)],
+      ["Frecuencia", g.frecuencia],
+      ["Vence", g.dia_pago ? "El día " + g.dia_pago : "—"],
+      ["Primer pago", mesLabel(g.mes_inicio)],
+      ["Estado " + ctx.mesCorto, ESTADO_TXT[estadoGasto(g, ctx.mes, ctx.pagosMes)]],
+      ["Próximo pago", tocaEnMes(g, ctx.mes) ? "Este mes" : prox ? mesLabel(prox) : "Ya pasó"],
+      ["Equiv. mensual", g.frecuencia === "Única vez" ? "—" : fmt(mensual(g))],
+      ["Creado", fechaCL(g.created_at)],
+    ];
+  },
   ingreso: (i) => [
     ["Monto", "+" + fmt(i.monto)],
     ["Fecha", fechaCL(i.fecha)],
     ["Origen", i.descripcion || "—"],
-    ["Registrado", fechaCL(i.created_at)],
+    ["Recurrente", i.recurrente ? "Sí, cada mes" : "No"],
   ],
-  prestamo: (p) => [
-    ["A quién", p.a_quien],
-    ["Monto", fmt(p.monto)],
-    ["Prestado el", fechaCL(p.fecha)],
-    ["Estado", p.devuelto ? "Devuelto" : "Pendiente"],
-    ["Devuelto el", p.fecha_devolucion ? fechaCL(p.fecha_devolucion) : "—"],
-  ],
+  prestamo: (p, ctx) => {
+    const debo = p.tipo === "debo";
+    return [
+      ["Tipo", debo ? "Me prestaron" : "Yo presté"],
+      [debo ? "Me prestó" : "Le presté a", p.a_quien],
+      ["Monto", fmt(p.monto)],
+      ["Abonado", fmt(ctx.abonado[p.id] || 0)],
+      ["Saldo", fmt(ctx.saldo(p))],
+      ["Fecha", fechaCL(p.fecha)],
+      ["Estado", p.devuelto ? (debo ? "Pagado" : "Devuelto") : "Pendiente"],
+      ["Cerrado el", p.fecha_devolucion ? fechaCL(p.fecha_devolucion) : "—"],
+    ];
+  },
   meta: (m) => [
     ["Objetivo", fmt(m.monto_objetivo)],
     ["Ahorrado", fmt(m.monto_actual)],
@@ -126,11 +246,45 @@ const DETALLE = {
   ],
 };
 
+// ───────────────────────── Exportar a Excel (CSV) ─────────────────────────
+function exportarCSV(d) {
+  const cat = Object.fromEntries(d.categorias.map((k) => [k.id, k.nombre]));
+  const fijo = Object.fromEntries(d.gastos.map((g) => [g.id, g.nombre]));
+  const meta = Object.fromEntries(d.metas.map((m) => [m.id, m.nombre]));
+  const prest = Object.fromEntries(d.prestamos.map((p) => [p.id, p]));
+  const filas = [
+    ...d.ingresos.map((i) => [i.fecha, "Ingreso", i.descripcion || "Ingreso", i.recurrente ? "Recurrente" : "", i.monto]),
+    ...d.variables.map((g) => [g.fecha, "Gasto", g.descripcion, cat[g.categoria_id] || "Sin categoría", -g.monto]),
+    ...d.pagos.map((p) => [isoLocal(new Date(p.pagado_en)), "Gasto fijo", fijo[p.gasto_id] || "Gasto fijo", "Mes " + p.mes, -p.monto]),
+    ...d.aportes.map((a) => [a.fecha, a.monto > 0 ? "Aporte a meta" : "Retiro de meta", meta[a.meta_id] || "Meta", "", -a.monto]),
+    ...d.prestamos.map((p) => [p.fecha, p.tipo === "debo" ? "Me prestaron" : "Presté", p.a_quien, p.devuelto ? "Cerrado" : "Pendiente", p.tipo === "debo" ? p.monto : -p.monto]),
+    ...d.abonos.map((a) => {
+      const p = prest[a.prestamo_id];
+      const debo = p?.tipo === "debo";
+      return [a.fecha, debo ? "Abono que pagué" : "Abono que me pagaron", p?.a_quien || "", "", debo ? -a.monto : a.monto];
+    }),
+  ].sort((a, b) => a[0].localeCompare(b[0]));
+  const esc = (v) => {
+    const s = String(v ?? "");
+    return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  // Separador ";" y BOM para que Excel en español lo abra bien con tildes
+  const csv = "﻿" + [["Fecha", "Tipo", "Detalle", "Categoría / nota", "Monto"], ...filas.map((f) => [fechaCL(f[0]), ...f.slice(1)])]
+    .map((f) => f.map(esc).join(";")).join("\r\n");
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `finanzas-${todayISO()}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 // ───────────────────────── Tema ─────────────────────────
 function tema(dark) {
   return dark
     ? {
-        // Fondo #11676A; tarjetas oscuras con sombra para que resalten; botones menta para contrastar con ambos.
         bg: "#11676A", side: "#0C4F52", card: "#0A3537", card2: "#114446", ink: "#EAF4F3", muted: "#9FC2C0",
         line: "#1A4F51", input: "#082C2E", fill: "#8ED6CF", accent: "#8ED6CF", accent2: "#A9E2DC", onAccent: "#062B2C",
         accentSoft: "rgba(142,214,207,.16)", shadow: "0 8px 22px rgba(2,32,34,.38), 0 1px 0 rgba(255,255,255,.04) inset",
@@ -156,9 +310,11 @@ button,a,input,select,textarea,label{touch-action:manipulation}
 button{-webkit-tap-highlight-color:transparent}
 input,select,textarea{font-family:inherit;border:1px solid ${c.line};background:${c.input};border-radius:10px;padding:10px 12px;font-size:16px;color:${c.ink};width:100%;min-width:0}
 input:focus,select:focus,textarea:focus{outline:none;border-color:${c.accent};box-shadow:0 0 0 3px ${c.accentSoft}}
+input[type=checkbox]{width:18px;height:18px;padding:0;margin:0;accent-color:${c.accent};flex-shrink:0}
 button{font-family:inherit}
 .card{background:${c.card};border:1px solid ${c.line};border-radius:14px;padding:20px;box-shadow:${c.shadow}}
 .lbl{display:flex;flex-direction:column;gap:6px;font-size:12px;color:${c.muted};font-weight:500}
+.chk{display:flex;align-items:center;gap:10px;font-size:14px;color:${c.ink};cursor:pointer;padding:4px 0}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:${c.fill};color:${c.onAccent};border:1px solid ${c.fill};padding:9px 15px;border-radius:10px;font-size:14px;cursor:pointer;font-weight:600;white-space:nowrap}
 .btn:hover{filter:brightness(1.06)}
 .btn:disabled{opacity:.6;cursor:default}
@@ -167,6 +323,7 @@ button{font-family:inherit}
 .btn.danger{background:transparent;color:${c.red};border-color:${c.line}}
 .icon-btn{background:none;border:none;cursor:pointer;color:${c.muted};padding:7px;border-radius:8px;display:inline-flex;align-items:center}
 .icon-btn:hover{background:${c.card2};color:${c.ink}}
+.icon-btn:disabled{opacity:.4;cursor:default}
 .titulo{font-size:15px;font-weight:600;color:${c.ink}}
 .sub{font-size:13px;color:${c.muted}}
 .nav{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:9px;cursor:pointer;font-size:14px;color:${c.muted};font-weight:500;border:none;background:none;width:100%;text-align:left}
@@ -176,19 +333,31 @@ button{font-family:inherit}
 .row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 20px;border-top:1px solid ${c.line};cursor:pointer;transition:background .15s}
 .row:hover{background:${c.card2}}
 .row.sel{background:${c.accentSoft}}
-.stat{background:none;border:none;text-align:left;cursor:pointer;font-family:inherit;padding:0;color:inherit;display:flex;flex-direction:column;gap:4px;min-width:0}
-.stat:hover .stat-v{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}
+.stat{background:none;border:none;text-align:left;font-family:inherit;padding:0;color:inherit;display:flex;flex-direction:column;gap:4px;min-width:0}
+button.stat{cursor:pointer}
+button.stat:hover .stat-v{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}
 .stat-v{font-size:20px;font-weight:600;letter-spacing:-.01em}
 .stat-l{font-size:13px;color:${c.muted}}
+.cifras{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:1px;background:${c.line};padding:0;overflow:hidden}
+.cifras>*{background:${c.card};padding:16px 18px}
+.cifras.n2{--n:2}.cifras.n3{--n:3}.cifras.n4{--n:4}
 .pill{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
+.seg{display:inline-flex;background:${c.card2};border-radius:10px;padding:3px;gap:2px}
+.seg button{border:none;background:none;color:${c.muted};font-size:13px;font-weight:500;padding:6px 11px;border-radius:8px;cursor:pointer;white-space:nowrap}
+.seg button.on{background:${c.card};color:${c.ink};font-weight:600}
+.filtros{display:flex;gap:8px;flex-wrap:wrap;padding:0 20px 14px}
+.buscar{position:relative;flex:1 1 180px;min-width:0}
+.buscar svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:${c.muted};pointer-events:none}
+.buscar input{padding-left:34px}
 .spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
 .shell{display:grid;grid-template-columns:232px minmax(0,1fr) 340px;min-height:100vh}
 .sidebar{display:flex}
 .topbar{display:none}
 .solo-angosto{display:none}
 @media (max-width:1199px){.shell{grid-template-columns:232px minmax(0,1fr)}.rightpanel{display:none}.solo-angosto{display:inline-flex}}
-@media (max-width:420px){.resumen-cifras .stat{padding:14px 12px !important}.stat-v{font-size:17px}}
 @media (max-width:899px){.shell{grid-template-columns:minmax(0,1fr)}.sidebar{display:none}.topbar{display:flex}.main{padding:16px 16px calc(28px + env(safe-area-inset-bottom)) !important}.two-col{grid-template-columns:1fr !important}}
+@media (max-width:560px){.cifras.n4{--n:2}}
+@media (max-width:420px){.cifras>*{padding:14px 12px}.stat-v{font-size:17px}}
 @media (min-width:1200px){.drawer{display:none !important}}
 @media (prefers-reduced-motion:reduce){*{transition:none !important}}
 ::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:${c.line};border-radius:4px}
@@ -290,28 +459,39 @@ function Logo({ c }) {
 
 // ───────────────────────── App principal ─────────────────────────
 const NAV = [
-  { key: "resumen", label: "Panel", icon: LayoutDashboard },
-  { key: "fijos", label: "Gastos fijos", icon: Receipt },
-  { key: "ingresos", label: "Ingresos", icon: TrendingUp },
-  { key: "prestamos", label: "Préstamos", icon: ArrowLeftRight },
-  { key: "metas", label: "Metas", icon: Target },
+  { key: "resumen", label: "Panel", corto: "Panel", icon: LayoutDashboard },
+  { key: "gastos", label: "Gastos", corto: "Gastos", icon: ShoppingBag },
+  { key: "fijos", label: "Gastos fijos", corto: "Fijos", icon: Receipt },
+  { key: "ingresos", label: "Ingresos", corto: "Ingresos", icon: TrendingUp },
+  { key: "prestamos", label: "Préstamos", corto: "Préstamos", icon: ArrowLeftRight },
+  { key: "metas", label: "Metas", corto: "Metas", icon: Target },
 ];
-const TABLAS_RT = ["profiles", "gastos_fijos", "pagos", "ingresos", "prestamos", "metas"];
+const TABLAS_RT = ["profiles", "gastos_fijos", "pagos", "ingresos", "prestamos", "metas", "gastos", "categorias", "aportes", "abonos"];
+const VACIO = { gastos: [], pagos: [], ingresos: [], prestamos: [], metas: [], variables: [], categorias: [], aportes: [], abonos: [] };
 
 function Finanzas({ user }) {
   const [perfil, setPerfil] = useState(null);
-  const [d, setD] = useState({ gastos: [], pagos: [], ingresos: [], prestamos: [], metas: [] });
+  const [d, setD] = useState(VACIO);
   const [cargando, setCargando] = useState(true);
   const [sync, setSync] = useState("ok"); // ok | guardando | error
   const [errMsg, setErrMsg] = useState("");
   const [tab, setTab] = useState("resumen");
   const [mes, setMes] = useState(mesKey(new Date()));
   const [sel, setSel] = useState(null); // { tipo, id }
-  const [modal, setModal] = useState(null); // "gasto" | "ingreso" | "prestamo" | "meta" | "importar"
+  const [modal, setModal] = useState(null); // tipo de FORMS | "importar" | "categorias"
   const [drawer, setDrawer] = useState(false);
+  const [instalable, setInstalable] = useState(!!promptInstalar);
 
   const dark = (perfil?.tema ?? "dark") === "dark";
   const c = tema(dark);
+
+  // Color de la barra del celular según el tema
+  useEffect(() => { document.querySelector('meta[name="theme-color"]')?.setAttribute("content", c.side); }, [c.side]);
+  useEffect(() => {
+    const h = () => setInstalable(true);
+    window.addEventListener("pwa-instalable", h);
+    return () => window.removeEventListener("pwa-instalable", h);
+  }, []);
 
   // ---- Carga ----
   const fetchAll = useCallback(async () => {
@@ -323,12 +503,16 @@ function Finanzas({ user }) {
       q("ingresos", "fecha", false),
       q("prestamos", "fecha", false),
       q("metas", "created_at", true),
+      q("gastos", "fecha", false),
+      q("categorias", "nombre", true),
+      q("aportes", "fecha", false),
+      q("abonos", "fecha", false),
     ]);
     const conError = res.find((r) => r.error);
     if (conError) { setSync("error"); setErrMsg(conError.error.message); return false; }
-    const [p, g, pa, i, pr, m] = res.map((r) => r.data);
+    const [p, g, pa, i, pr, m, v, ca, ap, ab] = res.map((r) => r.data);
     setPerfil(p || { id: user.id, nombre: user.email.split("@")[0], tema: "dark" });
-    setD({ gastos: g, pagos: pa, ingresos: i, prestamos: pr, metas: m });
+    setD({ gastos: g, pagos: pa, ingresos: i, prestamos: pr, metas: m, variables: v, categorias: ca, aportes: ap, abonos: ab });
     return true;
   }, [user.id, user.email]);
 
@@ -352,39 +536,143 @@ function Finanzas({ user }) {
     };
   }, [fetchAll, user.id]);
 
-  // ---- Escritura ----
-  const run = async (op) => {
+  // ---- Escritura: fn devuelve la consulta de Supabase (o un objeto con error) ----
+  const run = async (fn) => {
     setSync("guardando");
-    const { error } = await op;
-    if (error) { setSync("error"); setErrMsg(error.message); return false; }
-    await fetchAll();
-    setSync("ok");
-    return true;
+    try {
+      const r = await fn();
+      if (r?.error) throw r.error;
+      if (!(await fetchAll())) return false;
+      setSync("ok");
+      return true;
+    } catch (e) {
+      setSync("error");
+      setErrMsg(e?.message || String(e));
+      return false;
+    }
   };
 
+  // ---- Derivados ----
   const pagosMes = useMemo(() => new Set(d.pagos.filter((p) => p.mes === mes).map((p) => p.gasto_id)), [d.pagos, mes]);
+  const catMap = useMemo(() => Object.fromEntries(d.categorias.map((k) => [k.id, k.nombre])), [d.categorias]);
+  const nomCat = (id) => catMap[id] || "Sin categoría";
+  const abonado = useMemo(() => {
+    const m = {};
+    d.abonos.forEach((a) => { m[a.prestamo_id] = (m[a.prestamo_id] || 0) + a.monto; });
+    return m;
+  }, [d.abonos]);
+  const saldo = (p) => (p.devuelto ? 0 : Math.max(0, p.monto - (abonado[p.id] || 0)));
+  const enMes = (f) => (f || "").slice(0, 7) === mes;
 
+  const pagado = sum(d.pagos.filter((p) => p.mes === mes).map((p) => p.monto));
+  const pendientes = d.gastos.filter((g) => tocaEnMes(g, mes) && !pagosMes.has(g.id)).sort(ordenGastos(mes, pagosMes));
+  const pendiente = sum(pendientes.map((g) => montoMes(g, mes)));
+  const totalFijos = pagado + pendiente;
+  const variablesMes = d.variables.filter((g) => enMes(g.fecha));
+  const gastadoVar = sum(variablesMes.map((g) => g.monto));
+  const aportesMes = sum(d.aportes.filter((a) => enMes(a.fecha)).map((a) => a.monto));
+  const ingresosMes = sum(d.ingresos.filter((i) => enMes(i.fecha)).map((i) => i.monto));
+  const disponible = ingresosMes - totalFijos - gastadoVar - aportesMes;
+  const porCobrar = sum(d.prestamos.filter((p) => p.tipo !== "debo").map(saldo));
+  const deudas = sum(d.prestamos.filter((p) => p.tipo === "debo").map(saldo));
+  const ahorro = sum(d.metas.map((m) => m.monto_actual));
+  const prestamosPend = d.prestamos.filter((p) => saldo(p) > 0).length;
+  const atrasados = pendientes.filter((g) => estadoGasto(g, mes, pagosMes) === "atrasado").length;
+
+  // Ingresos recurrentes que todavía no se registran en el mes que estás viendo
+  const recurrentesPend = useMemo(() => {
+    const ultimo = {};
+    for (const i of d.ingresos) {
+      if (i.fecha.slice(0, 7) >= mes) continue;
+      const k = norm(i.descripcion);
+      if (!ultimo[k] || i.fecha > ultimo[k].fecha) ultimo[k] = i;
+    }
+    const yaEste = new Set(d.ingresos.filter((i) => i.fecha.slice(0, 7) === mes).map((i) => norm(i.descripcion)));
+    return Object.values(ultimo).filter((i) => i.recurrente && !yaEste.has(norm(i.descripcion)));
+  }, [d.ingresos, mes]);
+
+  const serie = useMemo(() => {
+    const out = [];
+    for (let k = 5; k >= 0; k--) {
+      const key = addMes(mes, -k);
+      out.push({
+        mes: MESES_ABBR[Number(key.slice(5)) - 1],
+        ingresos: sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === key).map((i) => i.monto)),
+        gastos: sum(d.pagos.filter((p) => p.mes === key).map((p) => p.monto)) + sum(d.variables.filter((g) => g.fecha.slice(0, 7) === key).map((g) => g.monto)),
+      });
+    }
+    return out;
+  }, [d.ingresos, d.pagos, d.variables, mes]);
+
+  const recientes = useMemo(() => {
+    const metaN = Object.fromEntries(d.metas.map((m) => [m.id, m.nombre]));
+    const prest = Object.fromEntries(d.prestamos.map((p) => [p.id, p]));
+    return [
+      ...d.ingresos.map((i) => ({ k: "i" + i.id, tipo: "ingreso", id: i.id, fecha: i.fecha, orden: i.created_at, titulo: i.descripcion || "Ingreso", monto: i.monto, color: "green" })),
+      ...d.variables.map((g) => ({ k: "v" + g.id, tipo: "variable", id: g.id, fecha: g.fecha, orden: g.created_at, titulo: g.descripcion || catMap[g.categoria_id] || "Gasto", monto: -g.monto, color: "red" })),
+      ...d.prestamos.map((p) => ({ k: "p" + p.id, tipo: "prestamo", id: p.id, fecha: p.fecha, orden: p.created_at, titulo: (p.tipo === "debo" ? "Me prestó " : "Préstamo a ") + p.a_quien, monto: p.tipo === "debo" ? p.monto : -p.monto, color: p.devuelto ? "muted" : "amber" })),
+      ...d.abonos.map((a) => {
+        const p = prest[a.prestamo_id];
+        const debo = p?.tipo === "debo";
+        return { k: "b" + a.id, tipo: "prestamo", id: a.prestamo_id, fecha: a.fecha, orden: a.created_at, titulo: (debo ? "Abono a " : "Abono de ") + (p?.a_quien || "—"), monto: debo ? -a.monto : a.monto, color: "amber" };
+      }),
+      ...d.aportes.map((a) => ({ k: "a" + a.id, tipo: "meta", id: a.meta_id, fecha: a.fecha, orden: a.created_at, titulo: (a.monto > 0 ? "Aporte a " : "Retiro de ") + (metaN[a.meta_id] || "meta"), monto: -a.monto, color: "accent" })),
+    ].sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.orden || "").localeCompare(a.orden || "")).slice(0, 10);
+  }, [d, catMap]);
+
+  // ---- Acciones ----
   const acciones = {
-    crear: (tipo, payload) => run(supabase.from(FORMS[tipo].tabla).insert(payload)),
-    editar: (tipo, id, payload) => run(supabase.from(FORMS[tipo].tabla).update(payload).eq("id", id)),
-    borrar: (tipo, id) => run(supabase.from(FORMS[tipo].tabla).delete().eq("id", id)),
+    crear: (tipo, payload) => run(() => supabase.from(FORMS[tipo].tabla).insert(payload)),
+    editar: (tipo, id, payload) => run(() => supabase.from(FORMS[tipo].tabla).update(payload).eq("id", id)),
+    borrar: (tipo, id) => run(() => supabase.from(FORMS[tipo].tabla).delete().eq("id", id)),
+    borrarDe: (tabla, id) => run(() => supabase.from(tabla).delete().eq("id", id)),
     togglePago: (g) =>
       pagosMes.has(g.id)
-        ? run(supabase.from("pagos").delete().eq("gasto_id", g.id).eq("mes", mes))
-        : run(supabase.from("pagos").upsert({ gasto_id: g.id, mes, monto: mensual(g) }, { onConflict: "gasto_id,mes" })),
+        ? run(() => supabase.from("pagos").delete().eq("gasto_id", g.id).eq("mes", mes))
+        : run(() => supabase.from("pagos").upsert({ gasto_id: g.id, mes, monto: montoMes(g, mes) || Number(g.monto) }, { onConflict: "gasto_id,mes" })),
     toggleDevuelto: (p) =>
-      run(supabase.from("prestamos").update({ devuelto: !p.devuelto, fecha_devolucion: !p.devuelto ? todayISO() : null }).eq("id", p.id)),
-    aportar: (m, v) => run(supabase.from("metas").update({ monto_actual: Math.max(0, m.monto_actual + v) }).eq("id", m.id)),
+      run(() => supabase.from("prestamos").update({ devuelto: !p.devuelto, fecha_devolucion: !p.devuelto ? todayISO() : null }).eq("id", p.id)),
+    // Abono parcial; si con eso se completa el monto, el préstamo queda cerrado
+    abonar: (p, monto) => run(async () => {
+      const { error } = await supabase.from("abonos").insert({ prestamo_id: p.id, monto, fecha: todayISO() });
+      if (error) return { error };
+      if (!p.devuelto && (abonado[p.id] || 0) + monto >= p.monto) {
+        return supabase.from("prestamos").update({ devuelto: true, fecha_devolucion: todayISO() }).eq("id", p.id);
+      }
+      return null;
+    }),
+    // Positivo = aporte, negativo = retiro. El "ahorrado" de la meta lo actualiza el trigger en Supabase.
+    aportar: (m, v) => {
+      const n = v < 0 ? -Math.min(-v, m.monto_actual) : v;
+      if (!n) return Promise.resolve(false);
+      return run(() => supabase.from("aportes").insert({ meta_id: m.id, monto: n, fecha: todayISO() }));
+    },
+    guardarCategoria: (k) =>
+      k.id
+        ? run(() => supabase.from("categorias").update({ nombre: k.nombre, presupuesto: k.presupuesto }).eq("id", k.id))
+        : run(() => supabase.from("categorias").insert({ nombre: k.nombre, presupuesto: k.presupuesto })),
+    crearSugeridas: () => run(() => supabase.from("categorias").insert(SUGERIDAS.filter((n) => !d.categorias.some((k) => k.nombre === n)).map((nombre) => ({ nombre })))),
+    registrarRecurrentes: (lista) =>
+      run(() => supabase.from("ingresos").insert(lista.map((i) => ({ monto: i.monto, descripcion: i.descripcion, recurrente: true, fecha: mismaFecha(i.fecha, mes) })))),
     editarNombre: (nombre) => {
       setPerfil((p) => ({ ...p, nombre }));
-      return run(supabase.from("profiles").update({ nombre }).eq("id", user.id));
+      return run(() => supabase.from("profiles").update({ nombre }).eq("id", user.id));
     },
     toggleTema: () => {
       const t = dark ? "light" : "dark";
       setPerfil((p) => ({ ...p, tema: t }));
-      return run(supabase.from("profiles").update({ tema: t }).eq("id", user.id));
+      return run(() => supabase.from("profiles").update({ tema: t }).eq("id", user.id));
     },
+    categorias: () => setModal("categorias"),
     importar: () => setModal("importar"),
+    exportar: () => exportarCSV(d),
+    instalar: async () => {
+      if (!promptInstalar) return;
+      promptInstalar.prompt();
+      await promptInstalar.userChoice;
+      promptInstalar = null;
+      setInstalable(false);
+    },
     salir: () => supabase.auth.signOut(),
   };
 
@@ -430,66 +718,45 @@ function Finanzas({ user }) {
     }
   };
 
-  // ---- Derivados ----
-  const pagosDelMes = d.pagos.filter((p) => p.mes === mes);
-  const pagado = sum(pagosDelMes.map((p) => p.monto));
-  const pendientes = d.gastos.filter((g) => !pagosMes.has(g.id));
-  const pendiente = sum(pendientes.map(mensual));
-  const totalMes = pagado + pendiente;
-  const ingresosMes = sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === mes).map((i) => i.monto));
-  const porCobrar = sum(d.prestamos.filter((p) => !p.devuelto).map((p) => p.monto));
-  const ahorro = sum(d.metas.map((m) => m.monto_actual));
-  const disponible = ingresosMes - totalMes;
-  const prestamosPend = d.prestamos.filter((p) => !p.devuelto).length;
-
-  const serie = useMemo(() => {
-    const out = [];
-    for (let k = 5; k >= 0; k--) {
-      const key = addMes(mes, -k);
-      out.push({
-        mes: MESES_ABBR[Number(key.slice(5)) - 1],
-        ingresos: sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === key).map((i) => i.monto)),
-        gastos: sum(d.pagos.filter((p) => p.mes === key).map((p) => p.monto)),
-      });
-    }
-    return out;
-  }, [d.ingresos, d.pagos, mes]);
-
-  const coleccion = { gasto: d.gastos, ingreso: d.ingresos, prestamo: d.prestamos, meta: d.metas };
+  const coleccion = { variable: d.variables, gasto: d.gastos, ingreso: d.ingresos, prestamo: d.prestamos, meta: d.metas };
   const item = sel ? coleccion[sel.tipo]?.find((x) => x.id === sel.id) : null;
   const seleccionar = (tipo, id) => {
     if (!tipo) { setSel(null); return; }
     setSel({ tipo, id });
     setDrawer(true);
   };
-  const ctx = { pagosMes, mesCorto: MESES_ABBR[Number(mes.slice(5)) - 1] };
-  const recientes = useMemo(
-    () => [
-      ...d.ingresos.map((i) => ({ tipo: "ingreso", id: i.id, fecha: i.fecha, titulo: i.descripcion || "Ingreso", monto: i.monto, signo: "+" })),
-      ...d.prestamos.map((p) => ({ tipo: "prestamo", id: p.id, fecha: p.fecha, titulo: "Préstamo a " + p.a_quien, monto: p.monto, signo: p.devuelto ? "✓" : "−" })),
-    ].sort((a, b) => b.fecha.localeCompare(a.fecha)).slice(0, 8),
-    [d.ingresos, d.prestamos]
-  );
 
   if (cargando) return <PantallaCarga texto="Cargando tus datos…" />;
 
-  const panelProps = { c, perfil, user, sel, item, ctx, acciones, onSel: seleccionar, recientes };
+  const mesTxt = mesLabel(mes).split(" ")[0];
+  const ctx = {
+    mes, pagosMes, nomCat, abonado, saldo,
+    mesCorto: MESES_ABBR[Number(mes.slice(5)) - 1],
+    abonosDe: (id) => d.abonos.filter((a) => a.prestamo_id === id),
+    aportesDe: (id) => d.aportes.filter((a) => a.meta_id === id),
+  };
+  const extras = { categorias: d.categorias, mes };
+  const panelProps = { c, perfil, user, sel, item, ctx, extras, acciones, instalable, onSel: seleccionar, recientes };
   const tituloTab = NAV.find((n) => n.key === tab)?.label;
   const iniciales = iniDe(perfil?.nombre || user.email);
+  const x = {
+    mes, mesTxt, ingresosMes, disponible, totalFijos, gastadoVar, aportesMes, pendiente, porCobrar, deudas, ahorro,
+    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend,
+  };
 
   return (
     <div style={{ minHeight: "100vh", background: c.bg, color: c.ink, fontFamily: "'Figtree', system-ui, sans-serif" }}>
       <style>{css(c)}</style>
 
-      {/* ── Barra superior móvil (arriba para que nada flotante la tape) ── */}
+      {/* ── Barra superior móvil ── */}
       <nav className="topbar" style={{ position: "sticky", top: 0, zIndex: 30, background: c.side, borderBottom: `1px solid ${c.line}`, padding: "calc(6px + env(safe-area-inset-top)) 4px 6px", justifyContent: "space-around" }}>
-        {NAV.map(({ key, label, icon: Icon }) => {
+        {NAV.map(({ key, corto, icon: Icon }) => {
           const on = tab === key;
           return (
             <button key={key} onClick={() => { setTab(key); window.scrollTo({ top: 0 }); }} aria-current={on ? "page" : undefined}
-              style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: on ? c.accentSoft : "none", border: "none", borderRadius: 10, color: on ? c.accent : c.muted, fontSize: 11, cursor: "pointer", padding: "7px 2px", fontWeight: on ? 600 : 500, minWidth: 0 }}>
+              style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: on ? c.accentSoft : "none", border: "none", borderRadius: 10, color: on ? c.accent : c.muted, fontSize: 11, cursor: "pointer", padding: "7px 1px", fontWeight: on ? 600 : 500, minWidth: 0 }}>
               <Icon size={19} />
-              {label.split(" ")[0]}
+              {corto}
             </button>
           );
         })}
@@ -499,11 +766,12 @@ function Finanzas({ user }) {
         {/* ── Sidebar ── */}
         <aside className="sidebar" style={{ flexDirection: "column", background: c.side, padding: "26px 16px", position: "sticky", top: 0, height: "100vh", borderRight: `1px solid ${c.line}` }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "0 8px 30px" }}><Logo c={c} /></div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             {NAV.map(({ key, label, icon: Icon }) => (
               <button key={key} className={`nav ${tab === key ? "on" : ""}`} onClick={() => setTab(key)}>
                 <Icon size={17} /> {label}
                 {key === "fijos" && pendientes.length > 0 && <span className="badge" style={{ background: c.redSoft, color: c.red }}>{pendientes.length}</span>}
+                {key === "ingresos" && recurrentesPend.length > 0 && <span className="badge" style={{ background: c.greenSoft, color: c.green }}>{recurrentesPend.length}</span>}
                 {key === "prestamos" && prestamosPend > 0 && <span className="badge" style={{ background: c.amberSoft, color: c.amber }}>{prestamosPend}</span>}
                 {key === "metas" && d.metas.length > 0 && <span className="badge" style={{ background: c.card2, color: c.muted }}>{d.metas.length}</span>}
               </button>
@@ -517,36 +785,46 @@ function Finanzas({ user }) {
         {/* ── Contenido ── */}
         <main className="main" style={{ padding: "26px 30px", minWidth: 0 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12, marginBottom: 22 }}>
-            <div>
-              <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0, letterSpacing: "-.01em" }}>{tab === "resumen" ? "Hola, " + ((perfil?.nombre || "").split(" ")[0] || "tú") : tituloTab}</h1>
-            </div>
+            <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0, letterSpacing: "-.01em" }}>{tab === "resumen" ? "Hola, " + ((perfil?.nombre || "").split(" ")[0] || "tú") : tituloTab}</h1>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <div style={{ display: "flex", alignItems: "center", background: c.card, border: `1px solid ${c.line}`, borderRadius: 10 }}>
                 <button className="icon-btn" onClick={() => setMes(addMes(mes, -1))} aria-label="Mes anterior"><ChevronLeft size={16} /></button>
                 <span style={{ fontSize: 14, fontWeight: 600, minWidth: 132, textAlign: "center" }}>{mesLabel(mes)}</span>
                 <button className="icon-btn" onClick={() => setMes(addMes(mes, 1))} aria-label="Mes siguiente"><ChevronRight size={16} /></button>
               </div>
-              <button className="solo-angosto" onClick={() => { setSel(null); setDrawer(true); }} style={{ width: 38, height: 38, borderRadius: "50%", border: "none", cursor: "pointer", background: c.accentSoft, color: c.accent, fontWeight: 700, fontSize: 13, alignItems: "center", justifyContent: "center" }}>
+              <button className="solo-angosto" onClick={() => { setSel(null); setDrawer(true); }} aria-label="Perfil y movimientos" style={{ width: 38, height: 38, borderRadius: "50%", border: "none", cursor: "pointer", background: c.accentSoft, color: c.accent, fontWeight: 700, fontSize: 13, alignItems: "center", justifyContent: "center" }}>
                 {iniciales}
               </button>
             </div>
           </div>
 
+          {/* Error visible también en el celular (ahí no hay sidebar) */}
+          {sync === "error" && (
+            <div role="alert" style={{ display: "flex", alignItems: "center", gap: 10, background: c.redSoft, color: c.red, borderRadius: 12, padding: "10px 12px 10px 14px", marginBottom: 16, fontSize: 14 }}>
+              <CloudOff size={16} style={{ flexShrink: 0 }} />
+              <span style={{ flex: 1, minWidth: 0 }}>{traducirError(errMsg)}</span>
+              <button className="icon-btn" style={{ color: c.red }} onClick={() => setSync("ok")} aria-label="Cerrar aviso"><X size={15} /></button>
+            </div>
+          )}
+
           {tab === "resumen" && (
-            <Resumen c={c} setModal={setModal} setTab={setTab} seleccionar={seleccionar}
-              ingresosMes={ingresosMes} disponible={disponible} pendiente={pendiente} porCobrar={porCobrar}
-              ahorro={ahorro} pagado={pagado} totalMes={totalMes} serie={serie} metas={d.metas}
-              gastos={d.gastos} pagosMes={pagosMes} onToggle={acciones.togglePago} mesTxt={mesLabel(mes).split(" ")[0]} />
+            <Resumen c={c} x={x} setModal={setModal} setTab={setTab} seleccionar={seleccionar} onToggle={acciones.togglePago} onCategorias={acciones.categorias} />
+          )}
+          {tab === "gastos" && (
+            <GastosVarTab c={c} variables={d.variables} categorias={d.categorias} variablesMes={variablesMes} mes={mes} nomCat={nomCat}
+              onSel={seleccionar} sel={sel} onAdd={() => setModal("variable")} onCategorias={acciones.categorias} />
           )}
           {tab === "fijos" && (
-            <GastosTab c={c} gastos={d.gastos} pagosMes={pagosMes} mesTxt={mesLabel(mes)} pagado={pagado} pendiente={pendiente} totalMes={totalMes}
+            <GastosTab c={c} gastos={d.gastos} pagosMes={pagosMes} mes={mes} pagado={pagado} pendiente={pendiente} totalFijos={totalFijos} atrasados={atrasados}
               onToggle={acciones.togglePago} onSel={seleccionar} sel={sel} onAdd={() => setModal("gasto")} />
           )}
           {tab === "ingresos" && (
-            <IngresosTab c={c} ingresos={d.ingresos} mes={mes} onSel={seleccionar} sel={sel} onAdd={() => setModal("ingreso")} />
+            <IngresosTab c={c} ingresos={d.ingresos} mes={mes} pendientes={recurrentesPend} onRegistrar={acciones.registrarRecurrentes}
+              onSel={seleccionar} sel={sel} onAdd={() => setModal("ingreso")} />
           )}
           {tab === "prestamos" && (
-            <PrestamosTab c={c} prestamos={d.prestamos} onToggle={acciones.toggleDevuelto} onSel={seleccionar} sel={sel} onAdd={() => setModal("prestamo")} />
+            <PrestamosTab c={c} prestamos={d.prestamos} abonado={abonado} saldo={saldo} porCobrar={porCobrar} deudas={deudas}
+              onToggle={acciones.toggleDevuelto} onSel={seleccionar} sel={sel} onAdd={() => setModal("prestamo")} />
           )}
           {tab === "metas" && (
             <MetasTab c={c} metas={d.metas} onAportar={acciones.aportar} onSel={seleccionar} sel={sel} onAdd={() => setModal("meta")} />
@@ -562,17 +840,22 @@ function Finanzas({ user }) {
       {/* ── Panel como cajón (pantallas angostas) ── */}
       {drawer && (
         <div className="drawer" onClick={() => setDrawer(false)} style={{ position: "fixed", inset: 0, background: "rgba(8,12,28,.55)", zIndex: 40 }}>
-          <div onClick={(e) => e.stopPropagation()} style={{ position: "absolute", top: 0, right: 0, bottom: 0, width: "min(380px, 100%)", background: c.side, padding: "20px 16px", overflowY: "auto" }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ position: "absolute", top: 0, right: 0, bottom: 0, width: "min(380px, 100%)", background: c.side, padding: "calc(20px + env(safe-area-inset-top)) 16px 20px", overflowY: "auto" }}>
             <Panel {...panelProps} onClose={() => setDrawer(false)} />
           </div>
         </div>
       )}
 
       {/* ── Modales ── */}
-      {modal && modal !== "importar" && (
-        <Modal c={c} titulo={{ gasto: "Nuevo gasto fijo", ingreso: "Nuevo ingreso", prestamo: "Nuevo préstamo", meta: "Nueva meta" }[modal]} onClose={() => setModal(null)}>
-          <FormRegistro c={c} tipo={modal} onCancel={() => setModal(null)}
+      {modal && FORMS[modal] && (
+        <Modal c={c} titulo={TITULO_MODAL[modal]} onClose={() => setModal(null)}>
+          <FormRegistro c={c} tipo={modal} extras={extras} onCancel={() => setModal(null)}
             onSubmit={async (payload) => { if (await acciones.crear(modal, payload)) setModal(null); }} />
+        </Modal>
+      )}
+      {modal === "categorias" && (
+        <Modal c={c} titulo="Categorías y presupuestos" onClose={() => setModal(null)}>
+          <CategoriasModal c={c} categorias={d.categorias} acciones={acciones} />
         </Modal>
       )}
       {modal === "importar" && (
@@ -596,13 +879,16 @@ function EstadoSync({ c, sync, errMsg }) {
 // ───────────────────────── Componentes visuales ─────────────────────────
 function Cifras({ c, items }) {
   return (
-    <section className="card resumen-cifras" style={{ display: "grid", gridTemplateColumns: `repeat(${items.length}, minmax(0,1fr))`, padding: 0 }}>
-      {items.map((x, k) => (
-        <div key={x.l} className="stat" style={{ padding: "16px 18px", borderLeft: k ? `1px solid ${c.line}` : "none", cursor: "default" }}>
-          <span className="stat-l">{x.l}</span>
-          <span className="stat-v" style={{ color: x.col || c.ink }}>{x.v}</span>
-        </div>
-      ))}
+    <section className={`card cifras n${items.length}`}>
+      {items.map((x) => {
+        const Tag = x.onClick ? "button" : "div";
+        return (
+          <Tag key={x.l} className="stat" onClick={x.onClick}>
+            <span className="stat-l">{x.l}</span>
+            <span className="stat-v" style={{ color: x.col || c.ink }}>{x.v}</span>
+          </Tag>
+        );
+      })}
     </section>
   );
 }
@@ -616,11 +902,18 @@ function Ring({ c, pct, size = 96, stroke = 7, color, children }) {
       <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
         <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={c.card2} strokeWidth={stroke} />
         <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={color} strokeWidth={stroke} strokeLinecap="round"
-          strokeDasharray={C} strokeDashoffset={C * (1 - p / 100)}
-          style={{ transition: "stroke-dashoffset .6s" }} />
+          strokeDasharray={C} strokeDashoffset={C * (1 - p / 100)} style={{ transition: "stroke-dashoffset .6s" }} />
       </svg>
       <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>{children}</div>
     </div>
+  );
+}
+
+function Barra({ c, pct, color }) {
+  return (
+    <span style={{ display: "block", height: 6, background: c.card2, borderRadius: 3, overflow: "hidden" }}>
+      <span style={{ display: "block", width: Math.max(0, Math.min(100, pct)) + "%", height: "100%", background: color, borderRadius: 3, transition: "width .4s" }} />
+    </span>
   );
 }
 
@@ -630,6 +923,25 @@ function Leyenda({ c, color, texto }) {
 
 function Vacio({ c, texto }) {
   return <div style={{ padding: "18px 20px 22px", color: c.muted, fontSize: 14, borderTop: `1px solid ${c.line}` }}>{texto}</div>;
+}
+
+function Buscador({ value, onChange, ph = "Buscar" }) {
+  return (
+    <div className="buscar">
+      <Search size={15} />
+      <input type="search" value={value} onChange={(e) => onChange(e.target.value)} placeholder={ph} aria-label={ph} />
+    </div>
+  );
+}
+
+function Segmentos({ value, onChange, opciones }) {
+  return (
+    <div className="seg" role="group">
+      {opciones.map(([v, l]) => (
+        <button key={v} type="button" className={value === v ? "on" : ""} aria-pressed={value === v} onClick={() => onChange(v)}>{l}</button>
+      ))}
+    </div>
+  );
 }
 
 function Modal({ c, titulo, onClose, children }) {
@@ -651,45 +963,77 @@ function Modal({ c, titulo, onClose, children }) {
   );
 }
 
-function FormRegistro({ c, tipo, inicial, editar, onSubmit, onCancel }) {
+function FormRegistro({ c, tipo, inicial, editar, extras, onSubmit, onCancel }) {
   const campos = FORMS[tipo].campos.filter((f) => editar || !f.soloEditar);
   const [v, setV] = useState(() =>
-    Object.fromEntries(campos.map((f) => [f.k, inicial?.[f.k] ?? (typeof f.def === "function" ? f.def() : f.def ?? "")]))
+    Object.fromEntries(campos.map((f) => {
+      const def = typeof f.def === "function" ? f.def(extras) : f.def;
+      const val = inicial?.[f.k] ?? def;
+      if (f.t === "check") return [f.k, !!val];
+      return [f.k, val === null || val === undefined ? "" : String(val)];
+    }))
   );
   const [enviando, setEnviando] = useState(false);
+  const set = (k, val) => setV((o) => ({ ...o, [k]: val }));
 
   const submit = async (e) => {
     e.preventDefault();
     const payload = {};
     for (const f of campos) {
-      if (f.t === "number") payload[f.k] = Math.max(0, Math.round(Number(v[f.k]) || 0));
-      else if (f.t === "date") payload[f.k] = v[f.k] || todayISO();
-      else payload[f.k] = typeof v[f.k] === "string" ? v[f.k].trim() : v[f.k];
-      if (f.req && !payload[f.k]) return;
+      const x = v[f.k];
+      let out;
+      if (f.t === "number") {
+        const n = Math.round(Number(x));
+        out = x === "" || !Number.isFinite(n) ? (f.opc ? null : 0) : Math.max(f.min ?? 0, Math.min(f.max ?? Number.MAX_SAFE_INTEGER, n));
+      } else if (f.t === "date") out = x || todayISO();
+      else if (f.t === "month") out = esMes(x) ? x : mesKey(new Date());
+      else if (f.t === "check") out = !!x;
+      else if (f.t === "cat") out = x === "" ? null : Number(x);
+      else out = typeof x === "string" ? x.trim() : x;
+      if (f.req && !out) return;
+      payload[f.k] = out;
     }
     setEnviando(true);
     await onSubmit(payload);
     setEnviando(false);
   };
 
+  const cats = extras?.categorias || [];
+
   return (
     <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {campos.map((f) => (
-        <label key={f.k} className="lbl">
-          {f.l}
-          {f.t === "select" ? (
-            <select value={v[f.k]} onChange={(e) => setV({ ...v, [f.k]: e.target.value })}>
-              {f.op.map((o) => <option key={o} value={o}>{o}</option>)}
-            </select>
-          ) : (
-            <input type={f.t} inputMode={f.t === "number" ? "numeric" : undefined} min={f.t === "number" ? (f.req ? 1 : 0) : undefined}
-              required={f.req} placeholder={f.ph} value={v[f.k]} onChange={(e) => setV({ ...v, [f.k]: e.target.value })} />
-          )}
-        </label>
-      ))}
-      {tipo === "gasto" && v.frecuencia && v.monto !== "" && (
-        <div style={{ fontSize: 12, color: c.muted }}>Equivale a {fmt(mensual({ monto: v.monto, frecuencia: v.frecuencia }))} al mes.</div>
-      )}
+      {campos.map((f) => {
+        if (f.t === "check") {
+          return (
+            <label key={f.k} className="chk">
+              <input type="checkbox" checked={v[f.k]} onChange={(e) => set(f.k, e.target.checked)} /> {f.l}
+            </label>
+          );
+        }
+        return (
+          <label key={f.k} className="lbl">
+            {f.l}
+            {f.t === "select" ? (
+              <select value={v[f.k]} onChange={(e) => set(f.k, e.target.value)}>
+                {f.op.map((o) => (typeof o === "string" ? { v: o, l: o } : o)).map((o) => <option key={o.v} value={o.v}>{o.l}</option>)}
+              </select>
+            ) : f.t === "cat" ? (
+              <>
+                <select value={v[f.k]} onChange={(e) => set(f.k, e.target.value)}>
+                  <option value="">Sin categoría</option>
+                  {cats.map((k) => <option key={k.id} value={k.id}>{k.nombre}</option>)}
+                </select>
+                {cats.length === 0 && <span style={{ fontSize: 11 }}>Crea categorías en la pestaña Gastos → Categorías.</span>}
+              </>
+            ) : (
+              <input type={f.t} inputMode={f.t === "number" ? "numeric" : undefined}
+                min={f.t === "number" ? (f.min ?? (f.req ? 1 : 0)) : undefined} max={f.t === "number" ? f.max : undefined}
+                required={f.req} placeholder={f.ph || (f.t === "month" ? "AAAA-MM" : undefined)} value={v[f.k]} onChange={(e) => set(f.k, e.target.value)} />
+            )}
+          </label>
+        );
+      })}
+      {tipo === "gasto" && v.monto !== "" && <div style={{ fontSize: 12, color: c.muted, lineHeight: 1.5 }}>{ayudaFrecuencia(v)}</div>}
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 4 }}>
         <button type="button" className="btn ghost" onClick={onCancel}>Cancelar</button>
         <button className="btn" disabled={enviando}>{enviando ? <Loader2 size={14} className="spin" /> : <Check size={14} />} Guardar</button>
@@ -698,29 +1042,61 @@ function FormRegistro({ c, tipo, inicial, editar, onSubmit, onCancel }) {
   );
 }
 
+// Lista corta de abonos o aportes, con opción de borrar uno mal ingresado
+function Historial({ c, titulo, filas, signo, onBorrar }) {
+  if (!filas.length) return null;
+  return (
+    <div style={{ marginTop: 22 }}>
+      <div style={{ fontSize: 12, color: c.muted, marginBottom: 6 }}>{titulo}</div>
+      {filas.slice(0, 10).map((a) => (
+        <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderTop: `1px solid ${c.line}`, fontSize: 13 }}>
+          <span style={{ color: c.muted, flex: 1 }}>{fechaCL(a.fecha)}</span>
+          <span style={{ fontWeight: 600 }}>{(a.monto * signo >= 0 ? "+" : "−") + fmt(Math.abs(a.monto))}</span>
+          <button className="icon-btn" style={{ padding: 4 }} aria-label="Borrar"
+            onClick={() => { if (window.confirm("¿Borrar este movimiento?")) onBorrar(a.id); }}>
+            <Trash2 size={13} />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // ───────────────────────── Panel derecho (perfil + detalle) ─────────────────────────
-function Panel({ c, perfil, user, sel, item, ctx, acciones, onSel, onClose, recientes }) {
+function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, onSel, onClose, recientes }) {
   const [menu, setMenu] = useState(false);
   const [editNombre, setEditNombre] = useState(false);
   const [nombre, setNombre] = useState(perfil?.nombre || "");
   const [editando, setEditando] = useState(false);
-  const [aporte, setAporte] = useState("");
+  const [monto, setMonto] = useState("");
   const dark = (perfil?.tema ?? "dark") === "dark";
 
-  useEffect(() => { setEditando(false); setAporte(""); }, [sel?.tipo, sel?.id]);
+  useEffect(() => { setEditando(false); setMonto(""); }, [sel?.tipo, sel?.id]);
   useEffect(() => { setNombre(perfil?.nombre || ""); }, [perfil?.nombre]);
 
   const borrar = async () => {
-    if (!window.confirm(`¿Eliminar "${TITULO[sel.tipo](item)}"? No se puede deshacer.`)) return;
+    if (!window.confirm(`¿Eliminar "${TITULO[sel.tipo](item, ctx)}"? No se puede deshacer.`)) return;
     if (await acciones.borrar(sel.tipo, item.id)) onSel(null);
+  };
+  const montoN = Math.abs(Math.round(Number(monto)) || 0);
+  const moverMeta = async (signo) => {
+    if (!montoN) return;
+    if (await acciones.aportar(item, signo * montoN)) setMonto("");
   };
 
   const opciones = [
     { icon: Pencil, t: "Editar nombre", f: () => setEditNombre(true) },
     { icon: dark ? Sun : Moon, t: dark ? "Tema claro" : "Tema oscuro", f: acciones.toggleTema },
+    { icon: Tags, t: "Categorías y presupuestos", f: acciones.categorias },
+    { icon: Download, t: "Exportar a Excel (CSV)", f: acciones.exportar },
+    instalable && { icon: Smartphone, t: "Instalar app", f: acciones.instalar },
     { icon: Upload, t: "Importar datos anteriores", f: acciones.importar },
     { icon: LogOut, t: "Cerrar sesión", f: acciones.salir, rojo: true },
-  ];
+  ].filter(Boolean);
+
+  const estado = sel?.tipo === "gasto" && item ? estadoGasto(item, ctx.mes, ctx.pagosMes) : null;
+  const saldo = sel?.tipo === "prestamo" && item ? ctx.saldo(item) : 0;
+  const debo = item?.tipo === "debo";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -762,7 +1138,7 @@ function Panel({ c, perfil, user, sel, item, ctx, acciones, onSel, onClose, reci
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
             <div style={{ minWidth: 0 }}>
               <div className="sub">{ETIQUETA[sel.tipo]}</div>
-              <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, wordBreak: "break-word" }}>{TITULO[sel.tipo](item)}</div>
+              <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, wordBreak: "break-word" }}>{TITULO[sel.tipo](item, ctx)}</div>
             </div>
             <div style={{ display: "flex" }}>
               <button className="icon-btn" onClick={() => setEditando(!editando)} aria-label="Editar"><Pencil size={15} /></button>
@@ -772,44 +1148,63 @@ function Panel({ c, perfil, user, sel, item, ctx, acciones, onSel, onClose, reci
 
           {editando ? (
             <div style={{ marginTop: 18 }}>
-              <FormRegistro key={sel.tipo + sel.id} c={c} tipo={sel.tipo} inicial={item} editar onCancel={() => setEditando(false)}
+              <FormRegistro key={sel.tipo + sel.id} c={c} tipo={sel.tipo} inicial={item} editar extras={extras} onCancel={() => setEditando(false)}
                 onSubmit={async (p) => { if (await acciones.editar(sel.tipo, item.id, p)) setEditando(false); }} />
             </div>
           ) : (
             <>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px 12px", marginTop: 22 }}>
                 {DETALLE[sel.tipo](item, ctx).map(([l, val]) => (
-                  <div key={l}>
+                  <div key={l} style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 12, color: c.muted }}>{l}</div>
-                    <div style={{ fontSize: 15, color: c.ink, marginTop: 4, fontWeight: 600 }}>{val}</div>
+                    <div style={{ fontSize: 15, color: l.startsWith("Estado") && val === "Atrasado" ? c.red : c.ink, marginTop: 4, fontWeight: 600, wordBreak: "break-word" }}>{val}</div>
                   </div>
                 ))}
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 24 }}>
-                {sel.tipo === "gasto" && (
+                {sel.tipo === "gasto" && (estado === "no-toca" ? (
+                  <div className="sub">Este mes no toca pagarlo.</div>
+                ) : (
                   <button className="btn" onClick={() => acciones.togglePago(item)}>
-                    {ctx.pagosMes.has(item.id) ? <><Circle size={14} /> Marcar pendiente</> : <><CheckCircle2 size={14} /> Marcar pagado ({ctx.mesCorto})</>}
+                    {estado === "pagado" ? <><Circle size={14} /> Marcar pendiente</> : <><CheckCircle2 size={14} /> Marcar pagado ({ctx.mesCorto})</>}
                   </button>
-                )}
+                ))}
                 {sel.tipo === "prestamo" && (
-                  <button className="btn" onClick={() => acciones.toggleDevuelto(item)}>
-                    {item.devuelto ? "Marcar como pendiente" : <><CheckCircle2 size={14} /> Marcar devuelto</>}
-                  </button>
+                  <>
+                    {saldo > 0 && (
+                      <form style={{ display: "flex", gap: 8 }} onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!montoN) return;
+                        if (await acciones.abonar(item, Math.min(montoN, saldo))) setMonto("");
+                      }}>
+                        <input type="number" inputMode="numeric" min={1} placeholder={"Abono (saldo " + fmt(saldo) + ")"} value={monto} onChange={(e) => setMonto(e.target.value)} />
+                        <button className="btn ghost">Abonar</button>
+                      </form>
+                    )}
+                    <button className="btn" onClick={() => acciones.toggleDevuelto(item)}>
+                      {item.devuelto ? "Marcar como pendiente" : <><CheckCircle2 size={14} /> {debo ? "Marcar pagado completo" : "Marcar devuelto completo"}</>}
+                    </button>
+                  </>
                 )}
-                {sel.tipo === "meta" && item.monto_actual < item.monto_objetivo && (
-                  <form style={{ display: "flex", gap: 8 }} onSubmit={async (e) => {
-                    e.preventDefault();
-                    const n = Math.round(Number(aporte));
-                    if (!n) return;
-                    if (await acciones.aportar(item, n)) setAporte("");
-                  }}>
-                    <input type="number" inputMode="numeric" placeholder="Aportar monto" value={aporte} onChange={(e) => setAporte(e.target.value)} />
+                {sel.tipo === "meta" && (
+                  <form style={{ display: "flex", gap: 8 }} onSubmit={(e) => { e.preventDefault(); moverMeta(1); }}>
+                    <input type="number" inputMode="numeric" min={1} placeholder="Monto" value={monto} onChange={(e) => setMonto(e.target.value)} />
                     <button className="btn"><Plus size={14} /> Aportar</button>
+                    {item.monto_actual > 0 && (
+                      <button type="button" className="btn ghost" onClick={() => moverMeta(-1)} aria-label="Retirar" title="Retirar"><Minus size={14} /></button>
+                    )}
                   </form>
                 )}
                 <button className="btn danger" onClick={borrar}><Trash2 size={14} /> Eliminar</button>
               </div>
+
+              {sel.tipo === "prestamo" && (
+                <Historial c={c} titulo="Abonos" filas={ctx.abonosDe(item.id)} signo={debo ? -1 : 1} onBorrar={(id) => acciones.borrarDe("abonos", id)} />
+              )}
+              {sel.tipo === "meta" && (
+                <Historial c={c} titulo="Aportes y retiros" filas={ctx.aportesDe(item.id)} signo={1} onBorrar={(id) => acciones.borrarDe("aportes", id)} />
+              )}
             </>
           )}
         </div>
@@ -817,13 +1212,13 @@ function Panel({ c, perfil, user, sel, item, ctx, acciones, onSel, onClose, reci
         <div className="card" style={{ padding: 0, overflow: "hidden" }}>
           <div className="titulo" style={{ padding: "18px 20px 12px" }}>Últimos movimientos</div>
           {recientes.length === 0 ? <Vacio c={c} texto="Todavía no hay movimientos." /> : recientes.map((r) => (
-            <div key={r.tipo + r.id} className="row" style={{ padding: "12px 20px" }} onClick={() => onSel(r.tipo, r.id)}>
+            <div key={r.k} className="row" style={{ padding: "12px 20px" }} onClick={() => onSel(r.tipo, r.id)}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.titulo}</div>
                 <div style={{ fontSize: 11, color: c.muted }}>{fechaCL(r.fecha)}</div>
               </div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: r.signo === "+" ? c.green : r.signo === "✓" ? c.muted : c.amber, whiteSpace: "nowrap" }}>
-                {r.signo === "✓" ? "" : r.signo}{fmt(r.monto)}
+              <div style={{ fontSize: 13, fontWeight: 700, color: c[r.color], whiteSpace: "nowrap" }}>
+                {(r.monto >= 0 ? "+" : "−") + fmt(Math.abs(r.monto))}
               </div>
             </div>
           ))}
@@ -836,25 +1231,136 @@ function Panel({ c, perfil, user, sel, item, ctx, acciones, onSel, onClose, reci
   );
 }
 
+// ───────────────────────── Presupuestos por categoría ─────────────────────────
+function Presupuestos({ c, categorias, variablesMes, onEditar }) {
+  const ids = new Set(categorias.map((k) => k.id));
+  const filas = categorias.map((k) => ({
+    id: k.id, nombre: k.nombre, tope: k.presupuesto,
+    gastado: sum(variablesMes.filter((g) => g.categoria_id === k.id).map((g) => g.monto)),
+  }));
+  const sinCat = sum(variablesMes.filter((g) => !ids.has(g.categoria_id)).map((g) => g.monto));
+  if (sinCat) filas.push({ id: "sin", nombre: "Sin categoría", tope: 0, gastado: sinCat });
+  const visibles = filas.filter((f) => f.tope > 0 || f.gastado > 0).sort((a, b) => b.gastado - a.gastado);
+
+  return (
+    <section className="card">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, gap: 8 }}>
+        <div className="titulo">Presupuesto del mes</div>
+        <button className="icon-btn" style={{ fontSize: 13, gap: 6 }} onClick={onEditar}><Tags size={14} /> Categorías</button>
+      </div>
+      {categorias.length === 0 ? (
+        <div style={{ color: c.muted, fontSize: 14 }}>Crea categorías (comida, transporte…) y ponles un tope mensual.</div>
+      ) : visibles.length === 0 ? (
+        <div style={{ color: c.muted, fontSize: 14 }}>Sin gastos este mes. Ponle presupuesto a tus categorías para ver cuánto te queda.</div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {visibles.map((f) => {
+            const pct = f.tope ? (f.gastado / f.tope) * 100 : 0;
+            const col = pct > 100 ? c.red : pct >= 80 ? c.amber : c.green;
+            return (
+              <div key={f.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 14 }}>
+                  <span style={{ fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.nombre}</span>
+                  <span style={{ whiteSpace: "nowrap" }}>{fmt(f.gastado)}{f.tope ? <span style={{ color: c.muted }}> / {fmt(f.tope)}</span> : null}</span>
+                </div>
+                {f.tope > 0 && (
+                  <>
+                    <Barra c={c} pct={pct} color={col} />
+                    <span className="sub" style={{ fontSize: 12, color: pct > 100 ? c.red : c.muted }}>
+                      {pct > 100 ? `Te pasaste por ${fmt(f.gastado - f.tope)}` : `Quedan ${fmt(f.tope - f.gastado)}`}
+                    </span>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CategoriasModal({ c, categorias, acciones }) {
+  const [nuevo, setNuevo] = useState({ nombre: "", presupuesto: "" });
+  const agregar = async (e) => {
+    e.preventDefault();
+    const nombre = nuevo.nombre.trim();
+    if (!nombre) return;
+    if (await acciones.guardarCategoria({ nombre, presupuesto: Math.max(0, Math.round(Number(nuevo.presupuesto)) || 0) })) setNuevo({ nombre: "", presupuesto: "" });
+  };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div className="sub" style={{ lineHeight: 1.5 }}>Presupuesto mensual por categoría (vacío = sin tope). Si borras una, sus gastos quedan como "Sin categoría".</div>
+      {categorias.length === 0 && (
+        <button className="btn ghost" onClick={acciones.crearSugeridas}><Plus size={14} /> Crear sugeridas ({SUGERIDAS.join(", ")})</button>
+      )}
+      {categorias.length > 0 && (
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1.3fr) minmax(0,1fr) 64px", gap: 8, fontSize: 12, color: c.muted }}>
+          <span>Nombre</span><span>Presupuesto</span><span />
+        </div>
+      )}
+      {categorias.map((k) => <FilaCategoria key={k.id} c={c} cat={k} acciones={acciones} />)}
+      <form onSubmit={agregar} style={{ display: "grid", gridTemplateColumns: "minmax(0,1.3fr) minmax(0,1fr) 64px", gap: 8, alignItems: "center", marginTop: 6 }}>
+        <input placeholder="Nueva categoría" value={nuevo.nombre} onChange={(e) => setNuevo({ ...nuevo, nombre: e.target.value })} />
+        <input type="number" inputMode="numeric" min={0} placeholder="$ al mes" value={nuevo.presupuesto} onChange={(e) => setNuevo({ ...nuevo, presupuesto: e.target.value })} />
+        <button className="btn" style={{ padding: "10px 0" }} aria-label="Agregar categoría"><Plus size={15} /></button>
+      </form>
+    </div>
+  );
+}
+
+function FilaCategoria({ c, cat, acciones }) {
+  const [v, setV] = useState({ nombre: cat.nombre, presupuesto: cat.presupuesto ? String(cat.presupuesto) : "" });
+  useEffect(() => { setV({ nombre: cat.nombre, presupuesto: cat.presupuesto ? String(cat.presupuesto) : "" }); }, [cat.nombre, cat.presupuesto]);
+  const pres = Math.max(0, Math.round(Number(v.presupuesto)) || 0);
+  const cambiado = v.nombre.trim() !== cat.nombre || pres !== cat.presupuesto;
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); if (v.nombre.trim() && cambiado) acciones.guardarCategoria({ id: cat.id, nombre: v.nombre.trim(), presupuesto: pres }); }}
+      style={{ display: "grid", gridTemplateColumns: "minmax(0,1.3fr) minmax(0,1fr) 64px", gap: 8, alignItems: "center" }}>
+      <input value={v.nombre} onChange={(e) => setV({ ...v, nombre: e.target.value })} aria-label="Nombre" />
+      <input type="number" inputMode="numeric" min={0} placeholder="Sin tope" value={v.presupuesto} onChange={(e) => setV({ ...v, presupuesto: e.target.value })} aria-label="Presupuesto" />
+      <div style={{ display: "flex" }}>
+        <button className="icon-btn" disabled={!cambiado} aria-label="Guardar" style={{ color: cambiado ? c.accent : c.muted }}><Check size={16} /></button>
+        <button type="button" className="icon-btn" aria-label="Borrar"
+          onClick={() => { if (window.confirm(`¿Borrar la categoría "${cat.nombre}"?`)) acciones.borrarDe("categorias", cat.id); }}>
+          <Trash2 size={15} />
+        </button>
+      </div>
+    </form>
+  );
+}
+
 // ───────────────────────── Pestañas ─────────────────────────
-function Resumen({ c, setModal, setTab, seleccionar, ingresosMes, disponible, pendiente, porCobrar, ahorro, pagado, totalMes, serie, metas, gastos, pagosMes, onToggle, mesTxt }) {
-  const pctPagado = totalMes > 0 ? Math.round((pagado / totalMes) * 100) : 0;
-  const porPagar = gastos.filter((g) => !pagosMes.has(g.id));
-  const metasTop = metas.slice(0, 3);
-  const negativo = disponible < 0;
+function PillGasto({ c, g, estado }) {
+  return (
+    <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
+      {estado === "atrasado" && <span className="pill" style={{ background: c.redSoft, color: c.red }}>Atrasado</span>}
+      <span className="pill" style={{ background: c.card2, color: c.muted }}>{g.frecuencia}</span>
+      {g.dia_pago ? <span style={{ fontSize: 11, color: c.muted }}>vence el {g.dia_pago}</span> : null}
+    </div>
+  );
+}
+
+function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias }) {
+  const pctPagado = x.totalFijos > 0 ? Math.round((x.pagado / x.totalFijos) * 100) : 0;
+  const metasTop = x.metas.slice(0, 3);
+  const negativo = x.disponible < 0;
+  const partes = [`gastos fijos ${fmt(x.totalFijos)}`, `otros gastos ${fmt(x.gastadoVar)}`];
+  if (x.aportesMes) partes.push(`${x.aportesMes > 0 ? "apartaste" : "sacaste"} ${fmt(Math.abs(x.aportesMes))} ${x.aportesMes > 0 ? "para" : "de"} metas`);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {/* Lo principal: cuánto queda */}
       <section className="card" style={{ padding: "22px 22px 20px" }}>
-        <div style={{ fontSize: 15, color: c.muted }}>{negativo ? "Te faltan" : "Te quedan"} en {mesTxt.toLowerCase()}</div>
+        <div style={{ fontSize: 15, color: c.muted }}>{negativo ? "Te faltan" : "Te quedan"} en {x.mesTxt.toLowerCase()}</div>
         <div style={{ fontSize: "clamp(38px, 9vw, 52px)", fontWeight: 700, letterSpacing: "-.025em", lineHeight: 1.05, margin: "6px 0 10px", color: negativo ? c.red : c.ink }}>
-          {fmt(Math.abs(disponible))}
+          {fmt(Math.abs(x.disponible))}
         </div>
         <div style={{ fontSize: 14, color: c.muted, lineHeight: 1.5 }}>
-          Entraron <b style={{ color: c.green, fontWeight: 600 }}>{fmt(ingresosMes)}</b> y tus gastos fijos del mes suman <b style={{ color: c.ink, fontWeight: 600 }}>{fmt(totalMes)}</b>.
+          Entraron <b style={{ color: c.green, fontWeight: 600 }}>{fmt(x.ingresosMes)}</b>; {partes.slice(0, -1).join(", ")}{partes.length > 1 ? " y " : ""}{partes[partes.length - 1]}.
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 18 }}>
+          <button className="btn" onClick={() => setModal("variable")}><Plus size={15} /> Gasto</button>
           <button className="btn" onClick={() => setModal("ingreso")}><Plus size={15} /> Ingreso</button>
           <button className="btn ghost" onClick={() => setModal("gasto")}><Plus size={15} /> Gasto fijo</button>
           <button className="btn ghost" onClick={() => setModal("prestamo")}><Plus size={15} /> Préstamo</button>
@@ -862,47 +1368,56 @@ function Resumen({ c, setModal, setTab, seleccionar, ingresosMes, disponible, pe
         </div>
       </section>
 
-      {/* Tres cifras secundarias en una sola franja */}
-      <section className="card resumen-cifras" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0,1fr))", padding: 0 }}>
-        {[
-          { v: pendiente, l: "Por pagar", col: pendiente > 0 ? c.red : c.ink, t: "fijos" },
-          { v: porCobrar, l: "Te deben", col: c.amber, t: "prestamos" },
-          { v: ahorro, l: "Ahorrado", col: c.ink, t: "metas" },
-        ].map((x, k) => (
-          <button key={x.l} className="stat" onClick={() => setTab(x.t)} style={{ padding: "16px 18px", borderLeft: k ? `1px solid ${c.line}` : "none" }}>
-            <span className="stat-l">{x.l}</span>
-            <span className="stat-v" style={{ color: x.col }}>{fmt(x.v)}</span>
-          </button>
-        ))}
-      </section>
+      {x.recurrentesPend.length > 0 && (
+        <button className="card" onClick={() => setTab("ingresos")} style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", cursor: "pointer", textAlign: "left", color: c.ink, fontFamily: "inherit", fontSize: 14 }}>
+          <Repeat size={18} color={c.green} style={{ flexShrink: 0 }} />
+          <span style={{ flex: 1 }}>
+            {x.recurrentesPend.length === 1 ? "Tienes 1 ingreso recurrente" : `Tienes ${x.recurrentesPend.length} ingresos recurrentes`} por registrar en {x.mesTxt.toLowerCase()}.
+          </span>
+          <ChevronRight size={16} color={c.muted} />
+        </button>
+      )}
+
+      <Cifras c={c} items={[
+        { l: "Fijos por pagar", v: fmt(x.pendiente), col: x.pendiente > 0 ? c.red : c.ink, onClick: () => setTab("fijos") },
+        { l: "Te deben", v: fmt(x.porCobrar), col: c.amber, onClick: () => setTab("prestamos") },
+        { l: "Debes", v: fmt(x.deudas), col: x.deudas > 0 ? c.red : c.ink, onClick: () => setTab("prestamos") },
+        { l: "Ahorrado", v: fmt(x.ahorro), onClick: () => setTab("metas") },
+      ]} />
 
       <div className="two-col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-        {/* Por pagar este mes: accionable */}
+        {/* Gastos fijos por pagar */}
         <section className="card" style={{ padding: 0, overflow: "hidden" }}>
           <div style={{ padding: "18px 20px 12px" }}>
-            <div className="titulo">Por pagar este mes</div>
-            <div style={{ height: 6, background: c.card2, borderRadius: 3, margin: "12px 0 6px", overflow: "hidden" }}>
-              <div style={{ width: pctPagado + "%", height: "100%", background: c.green, borderRadius: 3, transition: "width .4s" }} />
-            </div>
-            <div className="sub">Llevas pagado {fmt(pagado)} de {fmt(totalMes)} ({pctPagado}%)</div>
+            <div className="titulo">Fijos por pagar este mes</div>
+            <div style={{ margin: "12px 0 6px" }}><Barra c={c} pct={pctPagado} color={c.green} /></div>
+            <div className="sub">Llevas pagado {fmt(x.pagado)} de {fmt(x.totalFijos)} ({pctPagado}%)</div>
           </div>
-          {porPagar.length === 0 ? (
-            <div style={{ padding: "14px 20px 20px", borderTop: `1px solid ${c.line}`, fontSize: 14, color: gastos.length ? c.green : c.muted }}>
-              {gastos.length ? "Todo pagado este mes." : "Agrega tus gastos fijos para llevar la cuenta."}
+          {x.pendientes.length === 0 ? (
+            <div style={{ padding: "14px 20px 20px", borderTop: `1px solid ${c.line}`, fontSize: 14, color: x.totalFijos ? c.green : c.muted }}>
+              {x.totalFijos ? "Todo pagado este mes." : "No hay gastos fijos que toquen este mes."}
             </div>
-          ) : porPagar.slice(0, 5).map((g) => (
-            <div key={g.id} className="row" onClick={() => seleccionar("gasto", g.id)} style={{ padding: "11px 20px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                <button className="icon-btn" style={{ padding: 2 }} onClick={(e) => { e.stopPropagation(); onToggle(g); }} aria-label={"Marcar " + g.nombre + " como pagado"}>
-                  <Circle size={20} />
-                </button>
-                <span style={{ fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{g.nombre}</span>
+          ) : x.pendientes.slice(0, 5).map((g) => {
+            const atrasado = estadoGasto(g, x.mes, x.pagosMes) === "atrasado";
+            return (
+              <div key={g.id} className="row" onClick={() => seleccionar("gasto", g.id)} style={{ padding: "11px 20px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <button className="icon-btn" style={{ padding: 2 }} onClick={(e) => { e.stopPropagation(); onToggle(g); }} aria-label={"Marcar " + g.nombre + " como pagado"}>
+                    <Circle size={20} color={atrasado ? c.red : undefined} />
+                  </button>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{g.nombre}</div>
+                    {(atrasado || g.dia_pago) && (
+                      <div style={{ fontSize: 11, color: atrasado ? c.red : c.muted }}>{atrasado ? "Atrasado" : "Vence el " + g.dia_pago}</div>
+                    )}
+                  </div>
+                </div>
+                <span style={{ fontSize: 14, fontWeight: 600, whiteSpace: "nowrap" }}>{fmt(montoMes(g, x.mes))}</span>
               </div>
-              <span style={{ fontSize: 14, fontWeight: 600, whiteSpace: "nowrap" }}>{fmt(mensual(g))}</span>
-            </div>
-          ))}
-          {porPagar.length > 5 && (
-            <button className="icon-btn" style={{ margin: "4px 12px 12px", fontSize: 13 }} onClick={() => setTab("fijos")}>Ver los {porPagar.length}</button>
+            );
+          })}
+          {x.pendientes.length > 5 && (
+            <button className="icon-btn" style={{ margin: "4px 12px 12px", fontSize: 13 }} onClick={() => setTab("fijos")}>Ver los {x.pendientes.length}</button>
           )}
         </section>
 
@@ -925,9 +1440,7 @@ function Resumen({ c, setModal, setTab, seleccionar, ingresosMes, disponible, pe
                       <span style={{ fontWeight: 600 }}>{m.nombre}</span>
                       <span style={{ color: ok ? c.green : c.muted }}>{ok ? "Cumplida" : pct + "%"}</span>
                     </span>
-                    <span style={{ display: "block", height: 6, background: c.card2, borderRadius: 3, overflow: "hidden" }}>
-                      <span style={{ display: "block", width: pct + "%", height: "100%", background: ok ? c.green : c.accent, borderRadius: 3 }} />
-                    </span>
+                    <Barra c={c} pct={pct} color={ok ? c.green : c.accent} />
                     <span className="sub">{fmt(m.monto_actual)} de {fmt(m.monto_objetivo)}</span>
                   </button>
                 );
@@ -937,12 +1450,14 @@ function Resumen({ c, setModal, setTab, seleccionar, ingresosMes, disponible, pe
         </section>
       </div>
 
+      <Presupuestos c={c} categorias={x.categorias} variablesMes={x.variablesMes} onEditar={onCategorias} />
+
       {/* Historial */}
       <section className="card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
           <div>
-            <div className="titulo">Ingresos y gastos pagados</div>
-            <div className="sub" style={{ marginTop: 2 }}>Últimos 6 meses</div>
+            <div className="titulo">Ingresos y gastos</div>
+            <div className="sub" style={{ marginTop: 2 }}>Últimos 6 meses (gastos = fijos pagados + día a día)</div>
           </div>
           <div style={{ display: "flex", gap: 14 }}>
             <Leyenda c={c} color={c.green} texto="Ingresos" />
@@ -950,11 +1465,11 @@ function Resumen({ c, setModal, setTab, seleccionar, ingresosMes, disponible, pe
           </div>
         </div>
         <ResponsiveContainer width="100%" height={220}>
-          <AreaChart data={serie} margin={{ left: -10, right: 8, top: 8 }}>
+          <AreaChart data={x.serie} margin={{ left: -10, right: 8, top: 8 }}>
             <CartesianGrid vertical={false} stroke={c.line} />
             <XAxis dataKey="mes" tick={{ fontSize: 12, fill: c.muted }} axisLine={false} tickLine={false} />
             <YAxis tickFormatter={fmtShort} tick={{ fontSize: 12, fill: c.muted }} axisLine={false} tickLine={false} width={56} />
-            <Tooltip formatter={(v, n) => [fmt(v), n === "ingresos" ? "Ingresos" : "Gastos pagados"]}
+            <Tooltip formatter={(v, n) => [fmt(v), n === "ingresos" ? "Ingresos" : "Gastos"]}
               contentStyle={{ fontFamily: "Figtree", fontSize: 13, borderRadius: 10, border: `1px solid ${c.line}`, background: c.card, color: c.ink }}
               labelStyle={{ color: c.muted }} cursor={{ stroke: c.line }} />
             <Area type="monotone" dataKey="ingresos" stroke={c.green} strokeWidth={2} fill={c.green} fillOpacity={0.08} dot={false} activeDot={{ r: 4, fill: c.card, stroke: c.green, strokeWidth: 2 }} />
@@ -970,7 +1485,7 @@ function CabeceraLista({ c, titulo, onAdd, extra }) {
   return (
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 20px 14px", gap: 10, flexWrap: "wrap" }}>
       <div className="titulo">{titulo}</div>
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
         {extra}
         <button className="btn" onClick={onAdd} style={{ padding: "8px 14px" }}><Plus size={14} /> Agregar</button>
       </div>
@@ -978,56 +1493,165 @@ function CabeceraLista({ c, titulo, onAdd, extra }) {
   );
 }
 
-function GastosTab({ c, gastos, pagosMes, mesTxt, pagado, pendiente, totalMes, onToggle, onSel, sel, onAdd }) {
+// Gastos del día a día
+function GastosVarTab({ c, variables, categorias, variablesMes, mes, nomCat, onSel, sel, onAdd, onCategorias }) {
+  const [q, setQ] = useState("");
+  const [cat, setCat] = useState("");
+  const [todos, setTodos] = useState(false);
+  const nq = norm(q);
+  const ids = new Set(categorias.map((k) => k.id));
+  const lista = (nq || todos ? variables : variablesMes)
+    .filter((g) => cat === "" || (cat === "sin" ? !ids.has(g.categoria_id) : g.categoria_id === Number(cat)))
+    .filter((g) => !nq || norm(g.descripcion + " " + nomCat(g.categoria_id)).includes(nq));
+  const gastado = sum(variablesMes.map((g) => g.monto));
+  const presupuesto = sum(categorias.map((k) => k.presupuesto));
+  const conTope = new Set(categorias.filter((k) => k.presupuesto > 0).map((k) => k.id));
+  const queda = presupuesto - sum(variablesMes.filter((g) => conTope.has(g.categoria_id)).map((g) => g.monto));
+  const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Cifras c={c} items={[{ l: "Total del mes", v: fmt(totalMes) }, { l: "Pagado", v: fmt(pagado), col: c.green }, { l: "Por pagar", v: fmt(pendiente), col: pendiente > 0 ? c.red : c.ink }]} />
+      <Cifras c={c} items={[
+        { l: "Gastado en " + mesTxt, v: fmt(gastado), col: c.red },
+        { l: "Presupuesto", v: presupuesto ? fmt(presupuesto) : "—" },
+        { l: queda < 0 ? "Te pasaste" : "Queda", v: presupuesto ? fmt(Math.abs(queda)) : "—", col: presupuesto ? (queda < 0 ? c.red : c.green) : c.ink },
+      ]} />
+      <Presupuestos c={c} categorias={categorias} variablesMes={variablesMes} onEditar={onCategorias} />
       <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-        <CabeceraLista c={c} titulo={"Gastos de " + mesTxt.toLowerCase()} onAdd={onAdd} />
-        {gastos.length === 0 ? <Vacio c={c} texto="Sin gastos obligatorios todavía." /> : gastos.map((g) => {
-          const ok = pagosMes.has(g.id);
-          return (
-            <div key={g.id} className={`row ${sel?.tipo === "gasto" && sel.id === g.id ? "sel" : ""}`} onClick={() => onSel("gasto", g.id)}>
-              <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-                <button className="icon-btn" style={{ padding: 2 }} onClick={(e) => { e.stopPropagation(); onToggle(g); }} aria-label={ok ? "Marcar pendiente" : "Marcar pagado"}>
-                  {ok ? <CheckCircle2 size={22} color={c.green} /> : <Circle size={22} color={c.muted} />}
-                </button>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 14, fontWeight: 500, textDecoration: ok ? "line-through" : "none", color: ok ? c.muted : c.ink }}>{g.nombre}</div>
-                  <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
-                    <span className="pill" style={{ background: c.card2, color: c.muted }}>{g.frecuencia}</span>
-                    {g.frecuencia !== "Mensual" && <span style={{ fontSize: 11, color: c.muted }}>{fmt(mensual(g))}/mes</span>}
-                  </div>
-                </div>
+        <CabeceraLista c={c} titulo={nq ? "Resultados en todo el historial" : todos ? "Todos los gastos" : "Gastos de " + mesTxt} onAdd={onAdd} extra={
+          !nq && <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => setTodos(!todos)}>{todos ? "Solo este mes" : "Ver todos"}</button>
+        } />
+        <div className="filtros">
+          <Buscador value={q} onChange={setQ} ph="Buscar gasto" />
+          <select value={cat} onChange={(e) => setCat(e.target.value)} style={{ flex: "1 1 160px" }} aria-label="Filtrar por categoría">
+            <option value="">Todas las categorías</option>
+            {categorias.map((k) => <option key={k.id} value={k.id}>{k.nombre}</option>)}
+            <option value="sin">Sin categoría</option>
+          </select>
+        </div>
+        {lista.length === 0 ? <Vacio c={c} texto={nq || cat ? "Nada coincide con el filtro." : "Sin gastos registrados este mes."} /> : lista.map((g) => (
+          <div key={g.id} className={`row ${sel?.tipo === "variable" && sel.id === g.id ? "sel" : ""}`} onClick={() => onSel("variable", g.id)}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+              <div style={{ width: 36, height: 36, borderRadius: 10, background: c.redSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                <ShoppingBag size={16} color={c.red} />
               </div>
-              <div style={{ fontWeight: 700, fontSize: 14, whiteSpace: "nowrap" }}>{fmt(g.monto)}</div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{g.descripcion || nomCat(g.categoria_id)}</div>
+                <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(g.fecha)} · {nomCat(g.categoria_id)}</div>
+              </div>
             </div>
-          );
-        })}
+            <div style={{ fontWeight: 700, color: c.red, whiteSpace: "nowrap" }}>−{fmt(g.monto)}</div>
+          </div>
+        ))}
       </div>
     </div>
   );
 }
 
-function IngresosTab({ c, ingresos, mes, onSel, sel, onAdd }) {
-  const [todos, setTodos] = useState(false);
-  const lista = todos ? ingresos : ingresos.filter((i) => i.fecha.slice(0, 7) === mes);
-  const total = sum(lista.map((i) => i.monto));
+function GastosTab({ c, gastos, pagosMes, mes, pagado, pendiente, totalFijos, atrasados, onToggle, onSel, sel, onAdd }) {
+  const delMes = gastos.filter((g) => tocaEnMes(g, mes) || pagosMes.has(g.id)).sort(ordenGastos(mes, pagosMes));
+  const otros = gastos.filter((g) => !tocaEnMes(g, mes) && !pagosMes.has(g.id));
+  const mesTxt = mesLabel(mes).toLowerCase();
+
+  const fila = (g, enEste) => {
+    const estado = estadoGasto(g, mes, pagosMes);
+    const ok = estado === "pagado";
+    const prox = proximoMes(g, mes);
+    return (
+      <div key={g.id} className={`row ${sel?.tipo === "gasto" && sel.id === g.id ? "sel" : ""}`} onClick={() => onSel("gasto", g.id)}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+          {enEste ? (
+            <button className="icon-btn" style={{ padding: 2 }} onClick={(e) => { e.stopPropagation(); onToggle(g); }} aria-label={ok ? "Marcar pendiente" : "Marcar pagado"}>
+              {ok ? <CheckCircle2 size={22} color={c.green} /> : <Circle size={22} color={estado === "atrasado" ? c.red : c.muted} />}
+            </button>
+          ) : (
+            <span style={{ width: 26 }} />
+          )}
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 14, fontWeight: 500, textDecoration: ok ? "line-through" : "none", color: ok || !enEste ? c.muted : c.ink }}>{g.nombre}</div>
+            {enEste ? <PillGasto c={c} g={g} estado={estado} /> : (
+              <div style={{ fontSize: 12, color: c.muted, marginTop: 2 }}>{g.frecuencia} · {prox ? "Próximo: " + mesLabel(prox) : "Ya pasó"}</div>
+            )}
+          </div>
+        </div>
+        <div style={{ fontWeight: 700, fontSize: 14, whiteSpace: "nowrap", color: enEste ? c.ink : c.muted }}>{fmt(enEste ? montoMes(g, mes) || g.monto : g.monto)}</div>
+      </div>
+    );
+  };
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Cifras c={c} items={[{ l: todos ? "Total histórico" : "Total del mes", v: fmt(total), col: c.green }, { l: "Registros", v: String(lista.length) }]} />
+      <Cifras c={c} items={[
+        { l: "Total del mes", v: fmt(totalFijos) },
+        { l: "Pagado", v: fmt(pagado), col: c.green },
+        { l: atrasados ? `Por pagar (${atrasados} atrasado${atrasados > 1 ? "s" : ""})` : "Por pagar", v: fmt(pendiente), col: pendiente > 0 ? c.red : c.ink },
+      ]} />
+      <div className="card" style={{ padding: 0, overflow: "hidden" }}>
+        <CabeceraLista c={c} titulo={"Toca pagar en " + mesTxt} onAdd={onAdd} />
+        {delMes.length === 0 ? <Vacio c={c} texto={gastos.length ? "Este mes no toca pagar ninguno." : "Sin gastos fijos todavía."} /> : delMes.map((g) => fila(g, true))}
+      </div>
+      {otros.length > 0 && (
+        <div className="card" style={{ padding: 0, overflow: "hidden" }}>
+          <div className="titulo" style={{ padding: "18px 20px 14px" }}>No tocan este mes</div>
+          {otros.map((g) => fila(g, false))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function IngresosTab({ c, ingresos, mes, pendientes, onRegistrar, onSel, sel, onAdd }) {
+  const [todos, setTodos] = useState(false);
+  const [q, setQ] = useState("");
+  const nq = norm(q);
+  const base = nq || todos ? ingresos : ingresos.filter((i) => i.fecha.slice(0, 7) === mes);
+  const lista = base.filter((i) => !nq || norm(i.descripcion || "ingreso").includes(nq));
+  const total = sum(lista.map((i) => i.monto));
+  const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <Cifras c={c} items={[{ l: nq ? "Total encontrado" : todos ? "Total histórico" : "Total del mes", v: fmt(total), col: c.green }, { l: "Registros", v: String(lista.length) }]} />
+
+      {pendientes.length > 0 && (
+        <section className="card" style={{ padding: 0, overflow: "hidden" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "18px 20px 14px", flexWrap: "wrap" }}>
+            <div>
+              <div className="titulo">Recurrentes por registrar</div>
+              <div className="sub" style={{ marginTop: 2 }}>Se repiten cada mes y faltan en {mesTxt}.</div>
+            </div>
+            {pendientes.length > 1 && <button className="btn" onClick={() => onRegistrar(pendientes)}><Check size={14} /> Registrar todos</button>}
+          </div>
+          {pendientes.map((i) => (
+            <div key={i.id} className="row" style={{ cursor: "default" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                <Repeat size={16} color={c.green} style={{ flexShrink: 0 }} />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 500 }}>{i.descripcion || "Ingreso"}</div>
+                  <div style={{ fontSize: 12, color: c.muted }}>{fmt(i.monto)} · el día {Number(i.fecha.slice(8, 10))}</div>
+                </div>
+              </div>
+              <button className="btn ghost" style={{ padding: "6px 12px", fontSize: 12 }} onClick={() => onRegistrar([i])}>Registrar</button>
+            </div>
+          ))}
+        </section>
+      )}
+
       <div className="card" style={{ padding: 0, overflow: "hidden" }}>
         <CabeceraLista c={c} titulo="Ingresos" onAdd={onAdd} extra={
-          <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => setTodos(!todos)}>{todos ? "Solo este mes" : "Ver todos"}</button>
+          !nq && <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => setTodos(!todos)}>{todos ? "Solo este mes" : "Ver todos"}</button>
         } />
-        {lista.length === 0 ? <Vacio c={c} texto={todos ? "Sin ingresos registrados." : "Sin ingresos este mes."} /> : lista.map((i) => (
+        <div className="filtros"><Buscador value={q} onChange={setQ} ph="Buscar ingreso" /></div>
+        {lista.length === 0 ? <Vacio c={c} texto={nq ? "Nada coincide con la búsqueda." : todos ? "Sin ingresos registrados." : "Sin ingresos este mes."} /> : lista.map((i) => (
           <div key={i.id} className={`row ${sel?.tipo === "ingreso" && sel.id === i.id ? "sel" : ""}`} onClick={() => onSel("ingreso", i.id)}>
             <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
               <div style={{ width: 36, height: 36, borderRadius: 10, background: c.greenSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                 <ArrowUpRight size={17} color={c.green} />
               </div>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 14, fontWeight: 500 }}>{i.descripcion || "Ingreso"}</div>
+                <div style={{ fontSize: 14, fontWeight: 500, display: "flex", alignItems: "center", gap: 6 }}>
+                  {i.descripcion || "Ingreso"} {i.recurrente && <Repeat size={12} color={c.muted} aria-label="Recurrente" />}
+                </div>
                 <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(i.fecha)}</div>
               </div>
             </div>
@@ -1039,37 +1663,56 @@ function IngresosTab({ c, ingresos, mes, onSel, sel, onAdd }) {
   );
 }
 
-function PrestamosTab({ c, prestamos, onToggle, onSel, sel, onAdd }) {
-  const porCobrar = sum(prestamos.filter((p) => !p.devuelto).map((p) => p.monto));
-  const devuelto = sum(prestamos.filter((p) => p.devuelto).map((p) => p.monto));
-  const ordenados = [...prestamos].sort((a, b) => (a.devuelto === b.devuelto ? b.fecha.localeCompare(a.fecha) : a.devuelto ? 1 : -1));
+function PrestamosTab({ c, prestamos, abonado, saldo, porCobrar, deudas, onToggle, onSel, sel, onAdd }) {
+  const [filtro, setFiltro] = useState("todos");
+  const [q, setQ] = useState("");
+  const nq = norm(q);
+  const lista = prestamos
+    .filter((p) => filtro === "todos" || (filtro === "debo" ? p.tipo === "debo" : p.tipo !== "debo"))
+    .filter((p) => !nq || norm(p.a_quien).includes(nq))
+    .sort((a, b) => (a.devuelto === b.devuelto ? b.fecha.localeCompare(a.fecha) : a.devuelto ? 1 : -1));
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Cifras c={c} items={[{ l: "Te deben", v: fmt(porCobrar), col: c.amber }, { l: "Ya devuelto", v: fmt(devuelto), col: c.green }]} />
+      <Cifras c={c} items={[{ l: "Te deben", v: fmt(porCobrar), col: c.amber }, { l: "Debes", v: fmt(deudas), col: deudas > 0 ? c.red : c.ink }]} />
       <div className="card" style={{ padding: 0, overflow: "hidden" }}>
         <CabeceraLista c={c} titulo="Préstamos" onAdd={onAdd} />
-        {ordenados.length === 0 ? <Vacio c={c} texto="Sin préstamos registrados." /> : ordenados.map((p) => (
-          <div key={p.id} className={`row ${sel?.tipo === "prestamo" && sel.id === p.id ? "sel" : ""}`} onClick={() => onSel("prestamo", p.id)} style={{ flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: 1 }}>
-              <div style={{ width: 36, height: 36, borderRadius: 10, background: p.devuelto ? c.greenSoft : c.amberSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                {p.devuelto ? <ArrowDownLeft size={17} color={c.green} /> : <ArrowUpRight size={17} color={c.amber} />}
-              </div>
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 14, fontWeight: 600 }}>{p.a_quien}</div>
-                <div style={{ fontSize: 12, color: c.muted }}>
-                  {fechaCL(p.fecha)}{p.devuelto && p.fecha_devolucion ? `, devuelto el ${fechaCL(p.fecha_devolucion)}` : ""}
+        <div className="filtros">
+          <Segmentos value={filtro} onChange={setFiltro} opciones={[["todos", "Todos"], ["preste", "Me deben"], ["debo", "Debo"]]} />
+          <Buscador value={q} onChange={setQ} ph="Buscar persona" />
+        </div>
+        {lista.length === 0 ? <Vacio c={c} texto={prestamos.length ? "Nada coincide con el filtro." : "Sin préstamos registrados."} /> : lista.map((p) => {
+          const debo = p.tipo === "debo";
+          const ab = abonado[p.id] || 0;
+          const s = saldo(p);
+          const col = p.devuelto ? c.green : debo ? c.red : c.amber;
+          return (
+            <div key={p.id} className={`row ${sel?.tipo === "prestamo" && sel.id === p.id ? "sel" : ""}`} onClick={() => onSel("prestamo", p.id)} style={{ flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: 1 }}>
+                <div style={{ width: 36, height: 36, borderRadius: 10, background: p.devuelto ? c.greenSoft : debo ? c.redSoft : c.amberSoft, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  {p.devuelto ? <CheckCircle2 size={17} color={col} /> : debo ? <ArrowDownLeft size={17} color={col} /> : <ArrowUpRight size={17} color={col} />}
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{p.a_quien}</div>
+                  <div style={{ fontSize: 12, color: c.muted }}>
+                    {debo ? "Te prestó" : "Le prestaste"} el {fechaCL(p.fecha)}
+                    {p.devuelto && p.fecha_devolucion ? ` · cerrado el ${fechaCL(p.fecha_devolucion)}` : ab > 0 ? ` · abonado ${fmt(ab)}` : ""}
+                  </div>
                 </div>
               </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontWeight: 700, fontSize: 14, color: p.devuelto ? c.muted : c.ink, textDecoration: p.devuelto ? "line-through" : "none", whiteSpace: "nowrap" }}>{fmt(p.devuelto ? p.monto : s)}</div>
+                  {!p.devuelto && ab > 0 && <div style={{ fontSize: 11, color: c.muted }}>de {fmt(p.monto)}</div>}
+                </div>
+                <button className="btn ghost" style={{ padding: "6px 12px", fontSize: 12, color: p.devuelto ? c.green : c.muted, borderColor: p.devuelto ? c.green : c.line }}
+                  onClick={(e) => { e.stopPropagation(); onToggle(p); }}>
+                  {p.devuelto ? <><CheckCircle2 size={13} /> {debo ? "Pagado" : "Devuelto"}</> : debo ? "Marcar pagado" : "Marcar devuelto"}
+                </button>
+              </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span style={{ fontWeight: 700, fontSize: 14, color: p.devuelto ? c.muted : c.ink, textDecoration: p.devuelto ? "line-through" : "none" }}>{fmt(p.monto)}</span>
-              <button className="btn ghost" style={{ padding: "6px 12px", fontSize: 12, color: p.devuelto ? c.green : c.muted, borderColor: p.devuelto ? c.green : c.line }}
-                onClick={(e) => { e.stopPropagation(); onToggle(p); }}>
-                {p.devuelto ? <><CheckCircle2 size={13} /> Devuelto</> : "Marcar devuelto"}
-              </button>
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
@@ -1084,7 +1727,8 @@ function MetasTab({ c, metas, onAportar, onSel, sel, onAdd }) {
   };
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div className="sub">Lo que aportas se descuenta de "Te quedan" en el mes del aporte.</div>
         <button className="btn" onClick={onAdd}><Plus size={14} /> Nueva meta</button>
       </div>
       {metas.length === 0 ? (
@@ -1105,7 +1749,7 @@ function MetasTab({ c, metas, onAportar, onSel, sel, onAdd }) {
                 <div style={{ fontSize: 13, color: c.muted }}>{fmt(m.monto_actual)} de {fmt(m.monto_objetivo)}</div>
                 {!ok ? (
                   <form style={{ display: "flex", gap: 8, width: "100%" }} onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); aportar(m); }}>
-                    <input type="number" inputMode="numeric" placeholder="Aportar" value={aporte[m.id] || ""} onChange={(e) => setAporte({ ...aporte, [m.id]: e.target.value })} />
+                    <input type="number" inputMode="numeric" min={1} placeholder="Aportar" value={aporte[m.id] || ""} onChange={(e) => setAporte({ ...aporte, [m.id]: e.target.value })} />
                     <button className="btn ghost">Aportar</button>
                   </form>
                 ) : (
@@ -1139,7 +1783,6 @@ function leerLocal() {
 function leerPersona(obj, i) {
   const g = (k) => obj[LS_PREFIX + k] ?? null;
   let r = { gastosFijos: g(`gastosFijos:${i}`), estadoPagos: g(`estadoPagos:${i}`), ingresos: g(`ingresos:${i}`), metas: g(`metas:${i}`), prestamos: g(`prestamos:${i}`) };
-  // Llaves antiguas sin índice (solo persona 0), igual que en la v1
   if (i === 0 && !r.gastosFijos && !r.estadoPagos && !r.ingresos && !r.metas) {
     r = { gastosFijos: g("gastosFijos"), estadoPagos: g("estadoPagos"), ingresos: g("ingresos"), metas: g("metas"), prestamos: null };
   }
@@ -1157,7 +1800,7 @@ function ImportarModal({ c, tieneDatos, onImport, onClose }) {
   const [obj, setObj] = useState(local);
   const [texto, setTexto] = useState("");
   const [error, setError] = useState("");
-  const [estado, setEstado] = useState(null); // null | "importando" | {resultado}
+  const [estado, setEstado] = useState(null);
   const [copiado, setCopiado] = useState(false);
 
   const cargarTexto = () => {
