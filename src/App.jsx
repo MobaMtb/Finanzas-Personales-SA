@@ -15,7 +15,7 @@ import {
   LayoutDashboard, Receipt, TrendingUp, Target, Plus, Trash2, Pencil, Check, X,
   Sun, Moon, Circle, CheckCircle2, ArrowUpRight, ArrowDownLeft, ArrowLeftRight,
   Wallet, LogOut, Upload, ChevronLeft, ChevronRight, MoreVertical, Cloud, CloudOff,
-  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank, Package, Scale, Undo2,
+  Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank, Package, Scale, Undo2, Star, ShieldCheck, CalendarClock, Trophy, BadgeDollarSign,
 } from "lucide-react";
 
 // ───────────────────────── Supabase ─────────────────────────
@@ -69,6 +69,20 @@ const normVenta = (v, inv) => {
     detalle: items.map((i) => (i.cantidad > 1 ? i.cantidad + "× " : "") + i.nombre).join(", ") || "Venta",
   };
 };
+// Ganancia por tipo de producto (el descuento de cada venta se reparte entre sus productos)
+const rentabilidad = (ventas) => {
+  const g = {};
+  for (const v of ventas) {
+    const bruto = sum(v.items.map((i) => i.venta));
+    for (const it of v.items) {
+      const k = it.tipo === "pc" ? "PCs armados" : it.tipo === "notebook" ? "Notebooks" : it.categoria || "Piezas (sin categoría)";
+      const ajuste = bruto ? Math.round((v.ajuste * it.venta) / bruto) : 0;
+      const x = (g[k] ||= { k, unidades: 0, venta: 0, costo: 0, ganancia: 0 });
+      x.unidades += it.cantidad; x.venta += it.venta + ajuste; x.costo += it.costo; x.ganancia += it.ganancia + ajuste;
+    }
+  }
+  return Object.values(g).sort((a, b) => b.ganancia - a.ganancia);
+};
 const margenDe = (ganancia, venta) => (venta > 0 ? Math.round((ganancia / venta) * 100) : 0);
 // Plata que tienes invertida en lo que todavía no vendes (las piezas de un PC armado ya salieron del stock)
 const resumenInventario = (inv) => {
@@ -113,6 +127,18 @@ const repartir = (base, fondos) => {
 // - Cuadre: declaras cuánta plata tienes de verdad. Ese total se reparte por % en los fondos y,
 //   desde ese momento, todo lo que registres (ventas, ingresos, gastos, préstamos) lo va moviendo.
 //   Los fondos del negocio cambian con las ventas que agregues y lo que uses; lo que sobra es tu plata libre.
+// Reparte un monto entre varios fondos según su % (si todos tienen 0%, en partes iguales)
+const repartirEntre = (monto, lista) => {
+  const pesos = lista.map((x) => x.porcentaje || 0);
+  const total = sum(pesos);
+  let resto = monto;
+  return lista.map((x, i) => {
+    const m = i === lista.length - 1 ? resto : Math.round((monto * (total ? pesos[i] : 1)) / (total || lista.length));
+    resto -= m;
+    return m;
+  });
+};
+
 function calcularNegocio({ ventas, fondos, movimientos, decisiones, cuadre, flujos, base, mes }) {
   const fs = [...fondos].sort((a, b) => a.orden - b.orden || a.id - b.id);
   const negocio = fs.filter((f) => !f.personal);
@@ -162,10 +188,21 @@ function calcularNegocio({ ventas, fondos, movimientos, decisiones, cuadre, fluj
       if (enMes) asignadoMes[fondo.id] += monto;
     });
   }
+  // Usos (gastos del negocio) y sueldo: los dos bajan el fondo; el sueldo pasa a tu plata libre
+  const sueldoPorMes = {};
+  let sueldoSinCuadre = 0;
   for (const x of movimientos) {
     if (!(x.fondo_id in saldo)) continue;
     if (despues(x.created_at)) saldo[x.fondo_id] -= x.monto;
-    if (x.fecha.slice(0, 7) === mes) usadoMes[x.fondo_id] += x.monto;
+    if (x.tipo === "sueldo") {
+      const k = x.fecha.slice(0, 7);
+      sueldoPorMes[k] = (sueldoPorMes[k] || 0) + x.monto;
+      if (tCuadre == null) sueldoSinCuadre += x.monto;
+    } else if (x.fecha.slice(0, 7) === mes) usadoMes[x.fondo_id] += x.monto;
+  }
+  // Sin cuadre, el sueldo que sacas se suma a tus fondos personales
+  if (tCuadre == null && sueldoSinCuadre && personales.length) {
+    repartirEntre(sueldoSinCuadre, personales).forEach((m, i) => { saldo[personales[i].id] += m; });
   }
 
   // Plata real estimada desde el último cuadre
@@ -182,7 +219,7 @@ function calcularNegocio({ ventas, fondos, movimientos, decisiones, cuadre, fluj
     const salidas =
       sum(f.gastos.filter((g) => despues(g.created_at)).map((g) => g.monto)) +
       sum(f.pagos.filter((p) => despues(p.pagado_en)).map((p) => p.monto)) +
-      sum(movimientos.filter((x) => despues(x.created_at)).map((x) => x.monto)) +
+      sum(movimientos.filter((x) => x.tipo !== "sueldo" && despues(x.created_at)).map((x) => x.monto)) +
       sum(f.prestamos.filter((p) => p.tipo !== "debo" && despues(p.created_at)).map((p) => p.monto)) +
       sum(f.abonos.filter((a) => prest[a.prestamo_id]?.tipo === "debo" && despues(a.created_at)).map((a) => a.monto));
     plataHoy = cuadre.monto + entradas - salidas;
@@ -190,14 +227,7 @@ function calcularNegocio({ ventas, fondos, movimientos, decisiones, cuadre, fluj
     // Lo que no está apartado para el negocio es tu plata libre: se reparte entre los fondos personales
     if (personales.length) {
       const libre = plataHoy - sum(negocio.map((x) => saldo[x.id]));
-      const pesos = personales.map((x) => x.porcentaje || 0);
-      const totalPeso = sum(pesos) || personales.length;
-      let resto = libre;
-      personales.forEach((x, i) => {
-        const m = i === personales.length - 1 ? resto : Math.round((libre * (pesos[i] || (sum(pesos) ? 0 : 1))) / totalPeso);
-        saldo[x.id] = m;
-        resto -= m;
-      });
+      repartirEntre(libre, personales).forEach((m, i) => { saldo[personales[i].id] = m; });
     }
   }
 
@@ -212,6 +242,8 @@ function calcularNegocio({ ventas, fondos, movimientos, decisiones, cuadre, fluj
     personalDe: (key) => sum(ventas.filter((v) => v.fecha.slice(0, 7) === key && estadoDe(v).estado === "aplicada")
       .flatMap((v) => repartoDe(v).filter((x) => x.fondo.personal).map((x) => x.monto))),
     pctTotal: sum(fs.map((f) => f.porcentaje)),
+    pctPersonal: sum(personales.map((f) => f.porcentaje)),
+    sueldoDe: (key) => sueldoPorMes[key] || 0,
     saldoDe: (id) => filas.find((f) => f.id === id)?.saldo ?? 0,
     nombreDe: (id) => filas.find((f) => f.id === id)?.nombre || "—",
     fondoCosto: base === "costo_ganancia" && fs.length ? fs[iCosto] : null,
@@ -397,12 +429,23 @@ const FORMS = {
     campos: [
       { k: "nombre", l: "Nombre", t: "text", req: true, ph: "Ej. Vacaciones" },
       { k: "monto_objetivo", l: "Monto objetivo", t: "number", req: true },
+      { k: "fecha_objetivo", l: "¿Para cuándo? (opcional)", t: "date", opc: true },
       { k: "monto_actual", l: "Ahorrado (ajuste manual)", t: "number", soloEditar: true, def: 0 },
     ],
   },
+  negocioSueldo: {
+    tabla: "negocio_movimientos",
+    campos: [
+      { k: "tipo", t: "fijo", valor: "sueldo" },
+      { k: "descripcion", t: "fijo", valor: "Sueldo" },
+      { k: "monto", l: "Monto", t: "number", req: true, def: (x) => x?.sueldoPendiente || x?.sueldo || "" },
+      { k: "fondo_id", l: "Sale del fondo", t: "ref", src: "fondosUsables", req: true, def: (x) => x?.fondoSueldo, ayuda: "Primero arma el reparto en la pestaña Negocio." },
+      { k: "fecha", l: "Fecha", t: "date", def: todayISO },
+    ],
+  },
 };
-const ETIQUETA = { negocioMov: "Uso de fondo", negocioMeta: "Meta del negocio", venta: "Venta Revive Lab", variable: "Gasto", gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
-const TITULO_MODAL = { negocioMov: "Usar plata de un fondo", negocioMeta: "Nueva meta del negocio", variable: "Nuevo gasto", gasto: "Nuevo gasto fijo", ingreso: "Nuevo ingreso", prestamo: "Nuevo préstamo", meta: "Nueva meta" };
+const ETIQUETA = { negocioSueldo: "Sueldo", negocioMov: "Movimiento del negocio", negocioMeta: "Meta del negocio", venta: "Venta Revive Lab", variable: "Gasto", gasto: "Gasto fijo", ingreso: "Ingreso", prestamo: "Préstamo", meta: "Meta de ahorro" };
+const TITULO_MODAL = { negocioSueldo: "Sacar tu sueldo", negocioMov: "Usar plata de un fondo", negocioMeta: "Nueva meta del negocio", variable: "Nuevo gasto", gasto: "Nuevo gasto fijo", ingreso: "Nuevo ingreso", prestamo: "Nuevo préstamo", meta: "Nueva meta" };
 const TITULO = {
   negocioMov: (x) => x.descripcion || "Uso de fondo",
   negocioMeta: (x) => x.nombre,
@@ -413,9 +456,17 @@ const TITULO = {
   prestamo: (x) => x.a_quien,
   meta: (x) => x.nombre,
 };
+// Cuánto apartar al mes para llegar a la meta en su fecha (null si no tiene fecha)
+const cuotaMeta = (m) => {
+  if (!m.fecha_objetivo) return null;
+  const falta = Math.max(0, m.monto_objetivo - m.monto_actual);
+  const meses = Math.max(1, mesesEntre(mesKey(new Date()), m.fecha_objetivo.slice(0, 7)) + 1);
+  return Math.ceil(falta / meses);
+};
 const DETALLE = {
   negocioMov: (m, ctx) => [
-    ["Monto", "−" + fmt(m.monto)],
+    ["Tipo", m.tipo === "sueldo" ? "Tu sueldo (pasa a tu plata libre)" : "Gasto del negocio"],
+    ["Monto", (m.tipo === "sueldo" ? "" : "−") + fmt(m.monto)],
     ["Fondo", ctx.neg.nombreDe(m.fondo_id)],
     ["Fecha", fechaCL(m.fecha)],
     ["Detalle", m.descripcion || "—"],
@@ -479,6 +530,8 @@ const DETALLE = {
     ];
   },
   meta: (m) => [
+    ...(m.principal ? [["Meta", "Principal" + (m.emergencia ? " · emergencia" : "")]] : m.emergencia ? [["Meta", "Fondo de emergencia"]] : []),
+    ...(m.fecha_objetivo ? [["Para", fechaCL(m.fecha_objetivo)], ["Apartar al mes", fmt(cuotaMeta(m) || 0)]] : []),
     ["Objetivo", fmt(m.monto_objetivo)],
     ["Ahorrado", fmt(m.monto_actual)],
     ["Falta", fmt(Math.max(0, m.monto_objetivo - m.monto_actual))],
@@ -504,7 +557,9 @@ function exportarCSV(d, ventas = [], neg = null) {
       return [a.fecha, debo ? "Abono que pagué" : "Abono que me pagaron", p?.a_quien || "", "", debo ? -a.monto : a.monto];
     }),
     ...ventas.map((v) => [v.fecha, "Venta Revive Lab", v.detalle, `Total ${v.total} · invertido ${v.costo} · ganancia ${v.ganancia}`, v.dinero]),
-    ...d.negMov.map((m) => [m.fecha, "Negocio: uso de fondo", m.descripcion, neg ? neg.nombreDe(m.fondo_id) : "", -m.monto]),
+    ...d.negMov.map((m) => m.tipo === "sueldo"
+      ? [m.fecha, "Negocio: tu sueldo", "Sueldo", neg ? neg.nombreDe(m.fondo_id) : "", 0]
+      : [m.fecha, "Negocio: uso de fondo", m.descripcion, neg ? neg.nombreDe(m.fondo_id) : "", -m.monto]),
   ].sort((a, b) => a[0].localeCompare(b[0]));
   const esc = (v) => {
     const s = String(v ?? "");
@@ -870,7 +925,8 @@ function Finanzas({ user }) {
   const ventasMes = rl.ventas.filter((v) => enMes(v.fecha));
   const reviveMes = sum(ventasMes.map((v) => v.dinero));
   const gananciaReviveMes = sum(ventasMes.map((v) => v.ganancia));
-  const gastoNegocioMes = sum(d.negMov.filter((m) => enMes(m.fecha)).map((m) => m.monto));
+  // El sueldo no es gasto: es plata que pasa del negocio a ti
+  const gastoNegocioMes = sum(d.negMov.filter((m) => m.tipo !== "sueldo" && enMes(m.fecha)).map((m) => m.monto));
   const ingresosMes = sum(d.ingresos.filter((i) => enMes(i.fecha)).map((i) => i.monto)) + reviveMes;
   const disponible = ingresosMes - totalFijos - gastadoVar - aportesMes - gastoNegocioMes;
   const porCobrar = sum(d.prestamos.filter((p) => p.tipo !== "debo").map(saldo));
@@ -899,18 +955,39 @@ function Finanzas({ user }) {
         mes: MESES_ABBR[Number(key.slice(5)) - 1],
         ingresos: sum(d.ingresos.filter((i) => i.fecha.slice(0, 7) === key).map((i) => i.monto)) + sum(rl.ventas.filter((v) => v.fecha.slice(0, 7) === key).map((v) => v.dinero)),
         gastos: sum(d.pagos.filter((p) => p.mes === key).map((p) => p.monto)) + sum(d.variables.filter((g) => g.fecha.slice(0, 7) === key).map((g) => g.monto))
-          + sum(d.negMov.filter((m) => m.fecha.slice(0, 7) === key).map((m) => m.monto)),
+          + sum(d.negMov.filter((m) => m.tipo !== "sueldo" && m.fecha.slice(0, 7) === key).map((m) => m.monto)),
       });
     }
     return out;
   }, [d.ingresos, d.pagos, d.variables, d.negMov, rl.ventas, mes]);
+
+  // Gastos de un mes normal: fijos (equivalente mensual) + promedio de gastos del día a día de los últimos 3 meses
+  const gastoMensual = useMemo(() => {
+    const hoy = mesKey(new Date());
+    const fijos = sum(d.gastos.filter((g) => g.frecuencia !== "Única vez").map(mensual));
+    const meses = [1, 2, 3].map((k) => addMes(hoy, -k)).map((m) => sum(d.variables.filter((g) => g.fecha.slice(0, 7) === m).map((g) => g.monto))).filter((x) => x > 0);
+    const varProm = meses.length ? sum(meses) / meses.length : sum(d.variables.filter((g) => g.fecha.slice(0, 7) === hoy).map((g) => g.monto));
+    return Math.round(fijos + varProm);
+  }, [d.gastos, d.variables]);
+  // Gastos grandes que vienen (anuales, semestrales...) para ir apartando de a poco
+  const seViene = useMemo(() => {
+    const hoy = mesKey(new Date());
+    return d.gastos
+      .filter((g) => PERIODO[g.frecuencia] > 1 || g.frecuencia === "Única vez")
+      .map((g) => ({ g, prox: proximoMes(g, addMes(hoy, 1)) }))
+      .filter(({ prox }) => prox && mesesEntre(hoy, prox) >= 1 && mesesEntre(hoy, prox) <= 4)
+      .map(({ g, prox }) => ({ g, prox, meses: mesesEntre(hoy, prox), porMes: Math.ceil(Number(g.monto) / mesesEntre(hoy, prox)) }))
+      .sort((a, b) => a.meses - b.meses);
+  }, [d.gastos]);
 
   const recientes = useMemo(() => {
     const metaN = Object.fromEntries(d.metas.map((m) => [m.id, m.nombre]));
     const prest = Object.fromEntries(d.prestamos.map((p) => [p.id, p]));
     return [
       ...rl.ventas.map((v) => ({ k: "rl" + v.id, tipo: "venta", id: v.id, fecha: v.fecha, orden: "", titulo: "Revive Lab · " + v.detalle, monto: v.dinero, color: v.dinero < 0 ? "red" : "green" })),
-      ...d.negMov.map((m) => ({ k: "nm" + m.id, tipo: "negocioMov", id: m.id, fecha: m.fecha, orden: m.created_at, titulo: "Negocio · " + (m.descripcion || "uso de fondo"), monto: -m.monto, color: "red" })),
+      ...d.negMov.map((m) => m.tipo === "sueldo"
+        ? { k: "nm" + m.id, tipo: "negocioMov", id: m.id, fecha: m.fecha, orden: m.created_at, titulo: "Sueldo de Revive Lab", monto: m.monto, color: "accent" }
+        : { k: "nm" + m.id, tipo: "negocioMov", id: m.id, fecha: m.fecha, orden: m.created_at, titulo: "Negocio · " + (m.descripcion || "uso de fondo"), monto: -m.monto, color: "red" }),
       ...d.ingresos.map((i) => ({ k: "i" + i.id, tipo: "ingreso", id: i.id, fecha: i.fecha, orden: i.created_at, titulo: i.descripcion || "Ingreso", monto: i.monto, color: "green" })),
       ...d.variables.map((g) => ({ k: "v" + g.id, tipo: "variable", id: g.id, fecha: g.fecha, orden: g.created_at, titulo: g.descripcion || catMap[g.categoria_id] || "Gasto", monto: -g.monto, color: "red" })),
       ...d.prestamos.map((p) => ({ k: "p" + p.id, tipo: "prestamo", id: p.id, fecha: p.fecha, orden: p.created_at, titulo: (p.tipo === "debo" ? "Me prestó " : "Préstamo a ") + p.a_quien, monto: p.tipo === "debo" ? p.monto : -p.monto, color: p.devuelto ? "muted" : "amber" })),
@@ -972,6 +1049,18 @@ function Finanzas({ user }) {
     repartoSugerido: () => run(() => supabase.from("negocio_fondos").insert(FONDOS_SUGERIDOS.map((f, i) => ({ ...f, orden: i })))),
     // filas: [{ id?, nombre, porcentaje, personal }] en orden; borrados: ids que ya no están
     // Decidir qué hacer con una o varias ventas (aplicada | omitida); null = volver a "por decidir"
+    guardarSueldo: (n) => run(() => supabase.from("profiles").update({ negocio_sueldo: n }).eq("id", user.id)),
+    crearEmergencia: () => run(() => supabase.from("metas").insert({
+      nombre: "Fondo de emergencia", monto_objetivo: Math.max(1000, Math.ceil(gastoMensual / 1000) * 1000), emergencia: true,
+      principal: !d.metas.some((m) => m.principal),
+    })),
+    subirEmergencia: (m, meses) => run(() => supabase.from("metas").update({ monto_objetivo: Math.ceil((gastoMensual * meses) / 1000) * 1000 }).eq("id", m.id)),
+    // Solo puede haber una principal: primero se quita la actual
+    hacerPrincipal: (m) => run(async () => {
+      const { error } = await supabase.from("metas").update({ principal: false }).eq("principal", true);
+      if (error) return { error };
+      return supabase.from("metas").update({ principal: true }).eq("id", m.id);
+    }),
     decidirVentas: (ids, estado) => run(() =>
       estado
         ? supabase.from("negocio_ventas").upsert(ids.map((venta_id) => ({ venta_id, estado, cuadre_id: null })), { onConflict: "user_id,venta_id" })
@@ -1083,7 +1172,9 @@ function Finanzas({ user }) {
     abonosDe: (id) => d.abonos.filter((a) => a.prestamo_id === id),
     aportesDe: (id) => d.aportes.filter((a) => a.meta_id === id),
   };
-  const extras = { categorias: d.categorias, fondosUsables: neg.usables, mes };
+  const sueldo = perfil?.negocio_sueldo || 0;
+  const fondoSueldo = (neg.usables.find((f) => /gasto/i.test(f.nombre)) || neg.usables[0])?.id;
+  const extras = { categorias: d.categorias, fondosUsables: neg.usables, mes, sueldo, sueldoPendiente: Math.max(0, sueldo - neg.sueldoDe(mesKey(new Date()))), fondoSueldo };
   const navItems = rl.estado === "ok" ? [...NAV, NAV_NEGOCIO] : NAV;
   const panelProps = { c, perfil, user, sel, item, ctx, extras, acciones, instalable, rl, onSel: seleccionar, recientes };
   const tituloTab = navItems.find((n) => n.key === tab)?.label;
@@ -1091,6 +1182,7 @@ function Finanzas({ user }) {
   const x = {
     mes, mesTxt, ingresosMes, disponible, totalFijos, gastadoVar, aportesMes, pendiente, porCobrar, deudas, ahorro,
     pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, reviveMes, gananciaReviveMes, gastoNegocioMes, plataHoy: rl.estado === "ok" ? neg.plataHoy : null,
+    gastoMensual, seViene, metaPrincipal: d.metas.find((m) => m.principal) || null, emergencia: d.metas.find((m) => m.emergencia) || null,
   };
 
   return (
@@ -1158,7 +1250,7 @@ function Finanzas({ user }) {
           )}
 
           {tab === "resumen" && (
-            <Resumen c={c} x={x} setModal={setModal} setTab={setTab} seleccionar={seleccionar} onToggle={acciones.togglePago} onCategorias={acciones.categorias} />
+            <Resumen c={c} x={x} setModal={setModal} setTab={setTab} seleccionar={seleccionar} onToggle={acciones.togglePago} onCategorias={acciones.categorias} acciones={acciones} hayMetas={d.metas.length > 0} />
           )}
           {tab === "gastos" && (
             <GastosVarTab c={c} variables={d.variables} categorias={d.categorias} variablesMes={variablesMes} mes={mes} nomCat={nomCat}
@@ -1178,7 +1270,7 @@ function Finanzas({ user }) {
           )}
           {tab === "negocio" && (
             rl.estado === "ok" ? (
-              <NegocioTab c={c} neg={neg} ventas={rl.ventas} inventario={rl.inventario} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"}
+              <NegocioTab c={c} neg={neg} ventas={rl.ventas} inventario={rl.inventario} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"} sueldo={perfil?.negocio_sueldo || 0}
                 onSel={seleccionar} sel={sel} setModal={setModal} acciones={acciones} />
             ) : (
               <div className="card sub">Conecta Revive Lab desde el menú ⋮ del perfil para ver esta sección.</div>
@@ -1354,7 +1446,8 @@ function FormRegistro({ c, tipo, inicial, editar, extras, onSubmit, onCancel }) 
       if (f.t === "number") {
         const n = Math.round(Number(x));
         out = x === "" || !Number.isFinite(n) ? (f.opc ? null : 0) : Math.max(f.min ?? 0, Math.min(f.max ?? Number.MAX_SAFE_INTEGER, n));
-      } else if (f.t === "date") out = x || todayISO();
+      } else if (f.t === "date") out = x || (f.opc ? null : todayISO());
+      else if (f.t === "fijo") out = f.valor;
       else if (f.t === "month") out = esMes(x) ? x : mesKey(new Date());
       else if (f.t === "check") out = !!x;
       else if (f.t === "ref") out = x === "" || x == null ? null : Number(x);
@@ -1371,6 +1464,7 @@ function FormRegistro({ c, tipo, inicial, editar, extras, onSubmit, onCancel }) 
   return (
     <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {campos.map((f) => {
+        if (f.t === "fijo") return null;
         if (f.t === "check") {
           return (
             <label key={f.k} className="chk">
@@ -1558,6 +1652,9 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
                     </button>
                   </>
                 )}
+                {sel.tipo === "meta" && !item.principal && (
+                  <button className="btn ghost" onClick={() => acciones.hacerPrincipal(item)}><Star size={14} /> Hacer meta principal</button>
+                )}
                 {sel.tipo === "meta" && (
                   <form style={{ display: "flex", gap: 8 }} onSubmit={(e) => { e.preventDefault(); moverMeta(1); }}>
                     <input type="number" inputMode="numeric" min={1} placeholder="Monto" value={monto} onChange={(e) => setMonto(e.target.value)} />
@@ -1715,7 +1812,7 @@ function PillGasto({ c, g, estado }) {
   );
 }
 
-function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias }) {
+function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias, acciones, hayMetas }) {
   const pctPagado = x.totalFijos > 0 ? Math.round((x.pagado / x.totalFijos) * 100) : 0;
   const metasTop = x.metas.slice(0, 3);
   const negativo = x.disponible < 0;
@@ -1748,6 +1845,10 @@ function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias }
           <button className="btn ghost" onClick={() => setModal("meta")}><Plus size={15} /> Meta</button>
         </div>
       </section>
+
+      <MetaPrincipal c={c} m={x.metaPrincipal} gastoMensual={x.gastoMensual} hayMetas={hayMetas} onAportar={(m) => seleccionar("meta", m.id)} onIrMetas={() => setTab("metas")} acciones={acciones} />
+      {!x.emergencia && x.gastoMensual > 0 && <SugerenciaEmergencia c={c} gastoMensual={x.gastoMensual} onCrear={acciones.crearEmergencia} />}
+      {x.seViene.length > 0 && <SeViene c={c} lista={x.seViene} />}
 
       {x.recurrentesPend.length > 0 && (
         <button className="card" onClick={() => setTab("ingresos")} style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", cursor: "pointer", textAlign: "left", color: c.ink, fontFamily: "inherit", fontSize: 14 }}>
@@ -2068,7 +2169,7 @@ function IngresosTab({ c, ingresos, ventas, mes, pendientes, onRegistrar, onSel,
 }
 
 // ───────────────────────── Negocio (Revive Lab) ─────────────────────────
-function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base, onSel, sel, setModal, acciones }) {
+function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base, sueldo, onSel, sel, setModal, acciones }) {
   const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
   const ventasMes = ventas.filter((v) => v.fecha.slice(0, 7) === mes);
   const movMes = movimientos.filter((m) => m.fecha.slice(0, 7) === mes);
@@ -2085,6 +2186,8 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
       ]} />
 
       {!sinFondos && <CuadreCard c={c} neg={neg} acciones={acciones} />}
+
+      {!sinFondos && <SueldoCard c={c} neg={neg} sueldo={sueldo} acciones={acciones} setModal={setModal} />}
 
       {!sinFondos && neg.pendientes.length > 0 && <VentasPorDecidir c={c} neg={neg} onDecidir={acciones.decidirVentas} onSel={onSel} />}
 
@@ -2151,6 +2254,8 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
         </section>
       )}
 
+      <Rentabilidad c={c} ventas={ventas} />
+
       {inventario && <Inventario c={c} inv={inventario} />}
 
       {/* Metas del negocio */}
@@ -2213,10 +2318,10 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
         {movMes.length === 0 ? <Vacio c={c} texto="Cuando compres stock, pagues una deuda o un gasto del negocio, regístralo aquí: baja del fondo y de lo que te queda en el mes." /> : movMes.map((m) => (
           <div key={m.id} className={fila(sel?.tipo === "negocioMov" && sel.id === m.id)} onClick={() => onSel("negocioMov", m.id)}>
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 14, fontWeight: 500 }}>{m.descripcion || "Uso de fondo"}</div>
-              <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(m.fecha)} · {neg.nombreDe(m.fondo_id)}</div>
+              <div style={{ fontSize: 14, fontWeight: 500 }}>{m.tipo === "sueldo" ? "Tu sueldo" : m.descripcion || "Uso de fondo"}</div>
+              <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(m.fecha)} · {neg.nombreDe(m.fondo_id)}{m.tipo === "sueldo" ? " → tu plata libre" : ""}</div>
             </div>
-            <div style={{ fontWeight: 700, color: c.red, whiteSpace: "nowrap" }}>−{fmt(m.monto)}</div>
+            <div style={{ fontWeight: 700, color: m.tipo === "sueldo" ? c.accent : c.red, whiteSpace: "nowrap" }}>{m.tipo === "sueldo" ? "" : "−"}{fmt(m.monto)}</div>
           </div>
         ))}
       </section>
@@ -2302,6 +2407,179 @@ function DetalleVenta({ c, v, neg, onDecidir }) {
         ))}
       </div>
     </div>
+  );
+}
+
+// Regla simple con respaldo (Drexler, Fischer y Schoar, 2014): sueldo fijo y no mezclar la plata del negocio con la personal
+function SueldoCard({ c, neg, sueldo, acciones, setModal }) {
+  const [editar, setEditar] = useState(false);
+  const [v, setV] = useState(sueldo ? String(sueldo) : "");
+  const hoy = mesKey(new Date());
+  const sacado = neg.sueldoDe(hoy);
+  const guardar = async (e) => {
+    e.preventDefault();
+    const n = Math.max(0, Math.round(Number(v)) || 0);
+    if (await acciones.guardarSueldo(n)) setEditar(false);
+  };
+  const form = (
+    <form onSubmit={guardar} style={{ display: "flex", gap: 8, marginTop: 12 }}>
+      <input type="number" inputMode="numeric" min={0} placeholder="Tu sueldo al mes" value={v} onChange={(e) => setV(e.target.value)} aria-label="Sueldo mensual" />
+      <button className="btn"><Check size={14} /> Guardar</button>
+      {sueldo > 0 && <button type="button" className="btn ghost" onClick={() => setEditar(false)}>Cancelar</button>}
+    </form>
+  );
+  return (
+    <section className="card">
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <BadgeDollarSign size={17} color={c.accent} />
+        <div className="titulo">Tu sueldo de Revive Lab</div>
+      </div>
+      {!sueldo || editar ? (
+        <>
+          <div className="sub" style={{ marginTop: 6, lineHeight: 1.5 }}>
+            Págate un monto fijo al mes y no saques plata del negocio para otras cosas. En un estudio con microemprendedores, esta regla simple mejoró sus registros y sus ingresos más que un curso de contabilidad tradicional.
+          </div>
+          {form}
+        </>
+      ) : (
+        <>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, marginTop: 10 }}>
+            <span style={{ fontSize: 22, fontWeight: 700 }}>{fmt(sueldo)}<span className="sub"> al mes</span></span>
+            <span className="sub">sacaste {fmt(sacado)} este mes</span>
+          </div>
+          <div style={{ margin: "10px 0 6px" }}><Barra c={c} pct={(sacado / sueldo) * 100} color={sacado > sueldo ? c.amber : c.green} /></div>
+          {sacado > sueldo && <div style={{ fontSize: 13, color: c.amber }}>Sacaste {fmt(sacado - sueldo)} más que tu sueldo. Trata de que el negocio no pague gastos personales.</div>}
+          {neg.pctPersonal > 0 && (
+            <div className="sub" style={{ fontSize: 12, lineHeight: 1.5, marginTop: 6 }}>
+              Ojo: tu reparto también manda {neg.pctPersonal}% de cada venta a ti. Con sueldo fijo, conviene dejar esa parte en 0% para no pagarte dos veces.
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+            <button className="btn" style={{ padding: "8px 12px" }} disabled={!neg.usables.length} onClick={() => setModal("negocioSueldo")}><Wallet size={14} /> Sacar sueldo</button>
+            <button className="btn ghost" style={{ padding: "8px 12px" }} onClick={() => { setV(String(sueldo)); setEditar(true); }}><Pencil size={14} /> Cambiar</button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Rentabilidad({ c, ventas }) {
+  const [periodo, setPeriodo] = useState("3m");
+  const desde = addMes(mesKey(new Date()), -2);
+  const filas = rentabilidad(periodo === "3m" ? ventas.filter((v) => v.fecha.slice(0, 7) >= desde) : ventas);
+  const max = Math.max(1, ...filas.map((f) => f.ganancia));
+  return (
+    <section className="card">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <Trophy size={17} color={c.accent} />
+          <div className="titulo">Qué te deja más plata</div>
+        </div>
+        <Segmentos value={periodo} onChange={setPeriodo} opciones={[["3m", "3 meses"], ["todo", "Todo"]]} />
+      </div>
+      {filas.length === 0 ? <div className="sub">Sin ventas en este periodo.</div> : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {filas.map((f, i) => (
+            <div key={f.k} style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 14 }}>
+                <span style={{ fontWeight: 600 }}>{i === 0 ? "🏆 " : ""}{f.k} <span className="sub">({f.unidades})</span></span>
+                <span style={{ fontWeight: 700, color: f.ganancia < 0 ? c.red : c.green, whiteSpace: "nowrap" }}>{fmt(f.ganancia)}</span>
+              </div>
+              <Barra c={c} pct={(Math.max(0, f.ganancia) / max) * 100} color={i === 0 ? c.green : c.accent} />
+              <span className="sub" style={{ fontSize: 12 }}>Vendiste {fmt(f.venta)} · invertiste {fmt(f.costo)} · margen {margenDe(f.ganancia, f.venta)}%</span>
+            </div>
+          ))}
+          <div className="sub" style={{ fontSize: 12, lineHeight: 1.5 }}>Lo que más ganancia te deja es lo que más conviene comprar y tener en stock. Un margen alto con pocas unidades puede ser una oportunidad para vender más de eso.</div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+// Meta principal: enfocarse en una sola meta ayuda a ahorrar más (Soman y Zhao, 2011)
+function MetaPrincipal({ c, m, gastoMensual, hayMetas, onAportar, onIrMetas, acciones }) {
+  if (!m) {
+    if (!hayMetas) return null;
+    return (
+      <button className="card" onClick={onIrMetas} style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", cursor: "pointer", textAlign: "left", color: c.ink, fontFamily: "inherit", fontSize: 14 }}>
+        <Star size={18} color={c.amber} style={{ flexShrink: 0 }} />
+        <span style={{ flex: 1 }}>Elige una meta principal: enfocarse en una sola ayuda a ahorrar más.</span>
+        <ChevronRight size={16} color={c.muted} />
+      </button>
+    );
+  }
+  const falta = Math.max(0, m.monto_objetivo - m.monto_actual);
+  const pct = Math.min(100, Math.round((m.monto_actual / m.monto_objetivo) * 100));
+  const cuota = cuotaMeta(m);
+  const semanal = gastoMensual > 0 ? gastoMensual / (52 / 12) : 0;
+  const semanas = m.emergencia && semanal ? Math.floor(m.monto_actual / semanal) : null;
+  const unMesListo = m.emergencia && gastoMensual > 0 && m.monto_actual >= gastoMensual && m.monto_objetivo < gastoMensual * 3;
+  return (
+    <section className="card">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {m.emergencia ? <ShieldCheck size={17} color={c.green} /> : <Star size={17} color={c.amber} />}
+          <div className="titulo">{m.nombre}</div>
+        </div>
+        <span className="sub">{pct}%</span>
+      </div>
+      <div style={{ margin: "12px 0 8px" }}><Barra c={c} pct={pct} color={pct >= 100 ? c.green : c.accent} /></div>
+      <div className="sub" style={{ lineHeight: 1.6 }}>
+        {pct >= 100 ? "¡Meta cumplida!" : <>Llevas {fmt(m.monto_actual)} de {fmt(m.monto_objetivo)}; te faltan <b style={{ color: c.ink }}>{fmt(falta)}</b>.</>}
+        {semanas != null && <> Hoy cubre <b style={{ color: c.ink }}>{semanas} semana{semanas === 1 ? "" : "s"}</b> de tus gastos.</>}
+      </div>
+      {pct < 100 && (
+        <div style={{ fontSize: 14, marginTop: 8 }}>
+          {cuota != null
+            ? <>Para llegar el {fechaCL(m.fecha_objetivo)}, aparta <b>{fmt(cuota)}</b> este mes.</>
+            : <span className="sub">Ponle fecha (lápiz en el detalle) y te digo cuánto apartar al mes.</span>}
+        </div>
+      )}
+      {unMesListo && (
+        <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, background: c.greenSoft, fontSize: 13, color: c.ink, lineHeight: 1.5 }}>
+          Ya juntaste un mes de gastos. El siguiente paso recomendado es llegar a 3 meses.
+          <div><button className="btn ghost" style={{ marginTop: 8, padding: "6px 12px", fontSize: 13 }} onClick={() => acciones.subirEmergencia(m, 3)}>Subir meta a 3 meses ({fmt(Math.ceil((gastoMensual * 3) / 1000) * 1000)})</button></div>
+        </div>
+      )}
+      <div style={{ marginTop: 12 }}><button className="btn" style={{ padding: "8px 14px" }} onClick={() => onAportar(m)}><Plus size={14} /> Aportar</button></div>
+    </section>
+  );
+}
+
+function SugerenciaEmergencia({ c, gastoMensual, onCrear }) {
+  return (
+    <section className="card">
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <ShieldCheck size={17} color={c.green} />
+        <div className="titulo">Arma tu fondo de emergencia</div>
+      </div>
+      <div className="sub" style={{ marginTop: 8, lineHeight: 1.6 }}>
+        Un mes de tus gastos es aprox. <b style={{ color: c.ink }}>{fmt(gastoMensual)}</b>. Los estudios muestran que tener cerca de un mes de ingresos ahorrado baja bastante el riesgo de pasar apuros cuando aparece un imprevisto.
+      </div>
+      <button className="btn" style={{ marginTop: 12, padding: "8px 14px" }} onClick={onCrear}><Plus size={14} /> Crear meta de {fmt(Math.ceil(gastoMensual / 1000) * 1000)}</button>
+    </section>
+  );
+}
+
+// Recordatorio de gastos grandes que vienen (Karlan et al.: recordar un gasto puntual aumenta el ahorro)
+function SeViene({ c, lista }) {
+  return (
+    <section className="card" style={{ padding: 0, overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "18px 20px 12px" }}>
+        <CalendarClock size={17} color={c.amber} />
+        <div className="titulo">Se viene</div>
+      </div>
+      {lista.map(({ g, prox, meses, porMes }) => (
+        <div key={g.id} className="row" style={{ cursor: "default" }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>{g.nombre}</div>
+            <div style={{ fontSize: 12, color: c.muted }}>{mesLabel(prox)} · en {meses} mes{meses > 1 ? "es" : ""}{meses > 1 ? ` · aparta ${fmt(porMes)} al mes` : " · aparta todo este mes"}</div>
+          </div>
+          <div style={{ fontWeight: 700, whiteSpace: "nowrap" }}>{fmt(g.monto)}</div>
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -2651,7 +2929,7 @@ function MetasTab({ c, metas, onAportar, onSel, sel, onAdd }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-        <div className="sub">Lo que aportas se descuenta de "Te quedan" en el mes del aporte.</div>
+        <div className="sub" style={{ lineHeight: 1.5 }}>Lo que aportas se descuenta de "Te quedan" en el mes del aporte. Marca una como principal: enfocarse en una sola meta ayuda a ahorrar más.</div>
         <button className="btn" onClick={onAdd}><Plus size={14} /> Nueva meta</button>
       </div>
       {metas.length === 0 ? (
@@ -2664,7 +2942,16 @@ function MetasTab({ c, metas, onAportar, onSel, sel, onAdd }) {
             const activa = sel?.tipo === "meta" && sel.id === m.id;
             return (
               <div key={m.id} className="card" onClick={() => onSel("meta", m.id)} style={{ cursor: "pointer", outline: activa ? `2px solid ${c.accent}` : "none", display: "flex", flexDirection: "column", alignItems: "center", gap: 14 }}>
-                <div style={{ fontWeight: 700, fontSize: 15, alignSelf: "flex-start" }}>{m.nombre}</div>
+                <div style={{ alignSelf: "flex-start", display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontWeight: 700, fontSize: 15 }}>{m.nombre}</div>
+                  {(m.principal || m.emergencia || m.fecha_objetivo) && (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {m.principal && <span className="pill" style={{ background: c.amberSoft, color: c.amber }}><Star size={11} /> Principal</span>}
+                      {m.emergencia && <span className="pill" style={{ background: c.greenSoft, color: c.green }}><ShieldCheck size={11} /> Emergencia</span>}
+                      {m.fecha_objetivo && !ok && <span className="pill" style={{ background: c.card2, color: c.muted }}>{fmt(cuotaMeta(m))}/mes</span>}
+                    </div>
+                  )}
+                </div>
                 <Ring c={c} pct={pct} size={108} stroke={8} color={ok ? c.green : c.accent2}>
                   <span style={{ fontSize: 22, fontWeight: 700 }}>{Math.min(100, Math.round(pct))}%</span>
                   <span style={{ fontSize: 10, color: c.muted }}>{ok ? "cumplida" : "avance"}</span>
