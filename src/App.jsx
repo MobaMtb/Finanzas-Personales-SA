@@ -112,6 +112,13 @@ const FONDOS_SUGERIDOS = [
   { nombre: "Ahorro del negocio", porcentaje: 20, personal: false },
   { nombre: "Para mí", porcentaje: 10, personal: true },
 ];
+// Para quien no tiene negocio conectado: la plata libre es "Para gastar"
+const FONDOS_PERSONALES = [
+  { nombre: "Para gastar", porcentaje: 60, personal: true },
+  { nombre: "Ahorro", porcentaje: 20, personal: false },
+  { nombre: "Emergencia", porcentaje: 10, personal: false },
+  { nombre: "Deudas", porcentaje: 10, personal: false },
+];
 // Reparte "base" según el % de cada fondo. Si suman 100, el último absorbe el redondeo para que cuadre al peso.
 const repartir = (base, fondos) => {
   const totalPct = sum(fondos.map((f) => f.porcentaje));
@@ -761,6 +768,7 @@ const NAV = [
   { key: "fijos", label: "Gastos fijos", corto: "Fijos", icon: Receipt },
   { key: "ingresos", label: "Ingresos", corto: "Ingresos", icon: TrendingUp },
   { key: "prestamos", label: "Préstamos", corto: "Préstamos", icon: ArrowLeftRight },
+  { key: "fondos", label: "Fondos", corto: "Fondos", icon: PiggyBank },
   { key: "metas", label: "Metas", corto: "Metas", icon: Target },
 ];
 const NAV_NEGOCIO = { key: "negocio", label: "Revive Lab", corto: "Negocio", icon: Briefcase };
@@ -1046,7 +1054,7 @@ function Finanzas({ user }) {
     categorias: () => setModal("categorias"),
     importar: () => setModal("importar"),
     exportar: () => exportarCSV(d, rl.ventas, neg),
-    repartoSugerido: () => run(() => supabase.from("negocio_fondos").insert(FONDOS_SUGERIDOS.map((f, i) => ({ ...f, orden: i })))),
+    repartoSugerido: () => run(() => supabase.from("negocio_fondos").insert((rl.estado === "ok" ? FONDOS_SUGERIDOS : FONDOS_PERSONALES).map((f, i) => ({ ...f, orden: i })))),
     // filas: [{ id?, nombre, porcentaje, personal }] en orden; borrados: ids que ya no están
     // Decidir qué hacer con una o varias ventas (aplicada | omitida); null = volver a "por decidir"
     guardarSueldo: (n) => run(() => supabase.from("profiles").update({ negocio_sueldo: n }).eq("id", user.id)),
@@ -1181,7 +1189,7 @@ function Finanzas({ user }) {
   const iniciales = iniDe(perfil?.nombre || user.email);
   const x = {
     mes, mesTxt, ingresosMes, disponible, totalFijos, gastadoVar, aportesMes, pendiente, porCobrar, deudas, ahorro,
-    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, reviveMes, gananciaReviveMes, gastoNegocioMes, plataHoy: rl.estado === "ok" ? neg.plataHoy : null,
+    pagado, serie, metas: d.metas, pendientes, pagosMes, categorias: d.categorias, variablesMes, recurrentesPend, reviveMes, gananciaReviveMes, gastoNegocioMes, plataHoy: neg.plataHoy,
     gastoMensual, seViene, metaPrincipal: d.metas.find((m) => m.principal) || null, emergencia: d.metas.find((m) => m.emergencia) || null,
   };
 
@@ -1268,10 +1276,14 @@ function Finanzas({ user }) {
             <PrestamosTab c={c} prestamos={d.prestamos} abonado={abonado} saldo={saldo} porCobrar={porCobrar} deudas={deudas}
               onToggle={acciones.toggleDevuelto} onSel={seleccionar} sel={sel} onAdd={() => setModal("prestamo")} />
           )}
+          {tab === "fondos" && (
+            <FondosTab c={c} neg={neg} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"} conNegocio={rl.estado === "ok"}
+              onSel={seleccionar} sel={sel} setModal={setModal} acciones={acciones} />
+          )}
           {tab === "negocio" && (
             rl.estado === "ok" ? (
-              <NegocioTab c={c} neg={neg} ventas={rl.ventas} inventario={rl.inventario} metas={d.negMetas} movimientos={d.negMov} mes={mes} base={perfil?.negocio_base || "total"} sueldo={perfil?.negocio_sueldo || 0}
-                onSel={seleccionar} sel={sel} setModal={setModal} acciones={acciones} />
+              <NegocioTab c={c} neg={neg} ventas={rl.ventas} inventario={rl.inventario} metas={d.negMetas} mes={mes} sueldo={perfil?.negocio_sueldo || 0}
+                onSel={seleccionar} sel={sel} setModal={setModal} acciones={acciones} irFondos={() => setTab("fondos")} />
             ) : (
               <div className="card sub">Conecta Revive Lab desde el menú ⋮ del perfil para ver esta sección.</div>
             )
@@ -1310,7 +1322,7 @@ function Finanzas({ user }) {
       )}
       {modal === "reparto" && (
         <Modal c={c} titulo="Reparto de cada venta" onClose={() => setModal(null)}>
-          <RepartoModal c={c} fondos={neg.fondos} base={perfil?.negocio_base || "total"} desde={perfil?.negocio_desde || ""}
+          <RepartoModal c={c} fondos={neg.fondos} sugeridos={rl.estado === "ok" ? FONDOS_SUGERIDOS : FONDOS_PERSONALES} conNegocio={rl.estado === "ok"} base={perfil?.negocio_base || "total"} desde={perfil?.negocio_desde || ""}
             onGuardar={async (r) => { if (await acciones.guardarReparto(r)) setModal(null); }} />
         </Modal>
       )}
@@ -1817,7 +1829,7 @@ function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias, 
   const metasTop = x.metas.slice(0, 3);
   const negativo = x.disponible < 0;
   const partes = [`gastos fijos ${fmt(x.totalFijos)}`, `otros gastos ${fmt(x.gastadoVar)}`];
-  if (x.gastoNegocioMes) partes.push(`gastos del negocio ${fmt(x.gastoNegocioMes)}`);
+  if (x.gastoNegocioMes) partes.push(`gastos desde tus fondos ${fmt(x.gastoNegocioMes)}`);
   if (x.aportesMes) partes.push(`${x.aportesMes > 0 ? "apartaste" : "sacaste"} ${fmt(Math.abs(x.aportesMes))} ${x.aportesMes > 0 ? "para" : "de"} metas`);
 
   return (
@@ -1833,7 +1845,7 @@ function Resumen({ c, x, setModal, setTab, seleccionar, onToggle, onCategorias, 
           {x.reviveMes ? <> (de ventas de Revive Lab {fmt(x.reviveMes)}, con {fmt(x.gananciaReviveMes)} de ganancia)</> : null}; {partes.slice(0, -1).join(", ")}{partes.length > 1 ? " y " : ""}{partes[partes.length - 1]}.
         </div>
         {x.plataHoy != null && (
-          <button className="stat" onClick={() => setTab("negocio")} style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 12, fontSize: 14, color: c.muted }}>
+          <button className="stat" onClick={() => setTab("fondos")} style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 12, fontSize: 14, color: c.muted }}>
             <Scale size={15} /> Tu plata hoy (según tu último cuadre): <b className="stat-v" style={{ fontSize: 15, color: c.ink }}>{fmt(x.plataHoy)}</b>
           </button>
         )}
@@ -2169,33 +2181,26 @@ function IngresosTab({ c, ingresos, ventas, mes, pendientes, onRegistrar, onSel,
 }
 
 // ───────────────────────── Negocio (Revive Lab) ─────────────────────────
-function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base, sueldo, onSel, sel, setModal, acciones }) {
+// Fondos: tu plata real y cómo se reparte (para todos; las ventas de Revive Lab se suman si está conectado)
+function FondosTab({ c, neg, movimientos, mes, base, conNegocio, onSel, sel, setModal, acciones }) {
   const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
-  const ventasMes = ventas.filter((v) => v.fecha.slice(0, 7) === mes);
   const movMes = movimientos.filter((m) => m.fecha.slice(0, 7) === mes);
   const sinFondos = neg.fondos.length === 0;
   const fila = (activa) => `row ${activa ? "sel" : ""}`;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Cifras c={c} items={[
-        { l: "Vendiste en " + mesTxt, v: fmt(sum(ventasMes.map((v) => v.total))) },
-        { l: "Invertido en lo vendido", v: fmt(sum(ventasMes.map((v) => v.costo))) },
-        { l: `Ganancia (${margenDe(sum(ventasMes.map((v) => v.ganancia)), sum(ventasMes.map((v) => v.total)))}%)`, v: fmt(sum(ventasMes.map((v) => v.ganancia))), col: c.green },
-        { l: "Libre para ti", v: fmt(neg.personalDe(mes)), col: c.accent },
-      ]} />
+      <CuadreCard c={c} neg={neg} acciones={acciones} />
 
-      {!sinFondos && <CuadreCard c={c} neg={neg} acciones={acciones} />}
-
-      {!sinFondos && <SueldoCard c={c} neg={neg} sueldo={sueldo} acciones={acciones} setModal={setModal} />}
-
-      {!sinFondos && neg.pendientes.length > 0 && <VentasPorDecidir c={c} neg={neg} onDecidir={acciones.decidirVentas} onSel={onSel} />}
+      {conNegocio && !sinFondos && neg.pendientes.length > 0 && <VentasPorDecidir c={c} neg={neg} onDecidir={acciones.decidirVentas} onSel={onSel} />}
 
       {sinFondos ? (
         <section className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="titulo">Define cómo se reparte cada venta</div>
+          <div className="titulo">Arma tus fondos</div>
           <div className="sub" style={{ lineHeight: 1.6 }}>
-            Toda la plata de tus ventas ya cuenta en tus Ingresos. El reparto te dice para qué deberías apartar cada venta: sugerencia, Reinversión 50%, Gastos del negocio 10%, Deudas 10%, Ahorro 20% y 10% libre para ti. Después lo cambias como quieras.
+            {conNegocio
+              ? "Tu plata se divide en fondos con un porcentaje. Sugerencia: Reinversión 50%, Gastos del negocio 10%, Deudas 10%, Ahorro 20% y 10% libre para ti. Después lo cambias como quieras."
+              : "Tu plata se divide en fondos con un porcentaje. Sugerencia: Para gastar 60%, Ahorro 20%, Emergencia 10% y Deudas 10%. Después lo cambias como quieras."}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button className="btn" onClick={acciones.repartoSugerido}><Check size={14} /> Usar el sugerido</button>
@@ -2208,8 +2213,8 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
             <div>
               <div className="titulo">Fondos</div>
               <div className="sub" style={{ marginTop: 2 }}>
-                {base === "costo_ganancia" ? `Lo invertido vuelve a ${neg.fondoCosto?.nombre || "reinversión"}; se reparte la ganancia` : `% de ${base === "ganancia" ? "la ganancia" : "la venta completa"}`}
-                {neg.cuadre ? " · saldo según tu cuadre" : " · saldo de las ventas que agregaste"}
+                {neg.cuadre ? "Saldo según tu plata real" : conNegocio ? "Saldo de las ventas que agregaste" : "Declara tu plata real arriba para ver cuánto hay en cada uno"}
+                {conNegocio && (base === "costo_ganancia" ? ` · en ventas: lo invertido vuelve a ${neg.fondoCosto?.nombre || "reinversión"}` : ` · en ventas: % de ${base === "ganancia" ? "la ganancia" : "la venta completa"}`)}
               </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -2234,7 +2239,7 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
                   </div>
                   <div style={{ fontSize: 12, color: c.muted, marginTop: 2 }}>
                     {f.personal
-                      ? neg.cuadre ? "Tu plata libre: lo que no está apartado para el negocio" : `Libre para gastar · +${fmt(f.asignadoMes)} en ${mesTxt}`
+                      ? neg.cuadre ? "Tu plata libre: lo que no está apartado en otros fondos" : `Libre para gastar · +${fmt(f.asignadoMes)} en ${mesTxt}`
                       : `+${fmt(f.asignadoMes)} en ${mesTxt}${f.usadoMes ? ` · usaste ${fmt(f.usadoMes)}` : ""}`}
                   </div>
                 </div>
@@ -2252,6 +2257,58 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
             </div>
           )}
         </section>
+      )}
+
+      {/* Usos de los fondos */}
+      <section className="card" style={{ padding: 0, overflow: "hidden" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 20px 14px", gap: 8 }}>
+          <div className="titulo">Usos de los fondos en {mesTxt}</div>
+          {!sinFondos && <button className="icon-btn" style={{ fontSize: 13, gap: 6 }} onClick={() => setModal("negocioMov")}><Plus size={14} /> Registrar</button>}
+        </div>
+        {movMes.length === 0 ? <Vacio c={c} texto="Cuando uses plata de un fondo (compra de stock, pagar una deuda, sacar de tu ahorro…), regístralo aquí: baja del fondo y de lo que te queda en el mes." /> : movMes.map((m) => (
+          <div key={m.id} className={fila(sel?.tipo === "negocioMov" && sel.id === m.id)} onClick={() => onSel("negocioMov", m.id)}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 14, fontWeight: 500 }}>{m.tipo === "sueldo" ? "Tu sueldo" : m.descripcion || "Uso de fondo"}</div>
+              <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(m.fecha)} · {neg.nombreDe(m.fondo_id)}{m.tipo === "sueldo" ? " → tu plata libre" : ""}</div>
+            </div>
+            <div style={{ fontWeight: 700, color: m.tipo === "sueldo" ? c.accent : c.red, whiteSpace: "nowrap" }}>{m.tipo === "sueldo" ? "" : "−"}{fmt(m.monto)}</div>
+          </div>
+        ))}
+      </section>
+    </div>
+  );
+}
+
+function NegocioTab({ c, neg, ventas, inventario, metas, mes, sueldo, onSel, sel, setModal, acciones, irFondos }) {
+  const mesTxt = mesLabel(mes).split(" ")[0].toLowerCase();
+  const ventasMes = ventas.filter((v) => v.fecha.slice(0, 7) === mes);
+  const sinFondos = neg.fondos.length === 0;
+  const fila = (activa) => `row ${activa ? "sel" : ""}`;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <Cifras c={c} items={[
+        { l: "Vendiste en " + mesTxt, v: fmt(sum(ventasMes.map((v) => v.total))) },
+        { l: "Invertido en lo vendido", v: fmt(sum(ventasMes.map((v) => v.costo))) },
+        { l: `Ganancia (${margenDe(sum(ventasMes.map((v) => v.ganancia)), sum(ventasMes.map((v) => v.total)))}%)`, v: fmt(sum(ventasMes.map((v) => v.ganancia))), col: c.green },
+        { l: "Libre para ti", v: fmt(neg.personalDe(mes)), col: c.accent },
+      ]} />
+
+      {!sinFondos && <SueldoCard c={c} neg={neg} sueldo={sueldo} acciones={acciones} setModal={setModal} />}
+
+      {!sinFondos && neg.pendientes.length > 0 && (
+        <button className="card" onClick={irFondos} style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", cursor: "pointer", textAlign: "left", color: c.ink, fontFamily: "inherit", fontSize: 14 }}>
+          <PiggyBank size={18} color={c.amber} style={{ flexShrink: 0 }} />
+          <span style={{ flex: 1 }}>Tienes {neg.pendientes.length} venta{neg.pendientes.length > 1 ? "s" : ""} por repartir en tus fondos.</span>
+          <ChevronRight size={16} color={c.muted} />
+        </button>
+      )}
+      {sinFondos && (
+        <button className="card" onClick={irFondos} style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", cursor: "pointer", textAlign: "left", color: c.ink, fontFamily: "inherit", fontSize: 14 }}>
+          <PiggyBank size={18} color={c.accent} style={{ flexShrink: 0 }} />
+          <span style={{ flex: 1 }}>Arma tus fondos para repartir cada venta (pestaña Fondos).</span>
+          <ChevronRight size={16} color={c.muted} />
+        </button>
       )}
 
       <Rentabilidad c={c} ventas={ventas} />
@@ -2309,22 +2366,6 @@ function NegocioTab({ c, neg, ventas, inventario, metas, movimientos, mes, base,
         ))}
       </section>
 
-      {/* Usos de los fondos */}
-      <section className="card" style={{ padding: 0, overflow: "hidden" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 20px 14px", gap: 8 }}>
-          <div className="titulo">Usos de los fondos en {mesTxt}</div>
-          {!sinFondos && <button className="icon-btn" style={{ fontSize: 13, gap: 6 }} onClick={() => setModal("negocioMov")}><Plus size={14} /> Registrar</button>}
-        </div>
-        {movMes.length === 0 ? <Vacio c={c} texto="Cuando compres stock, pagues una deuda o un gasto del negocio, regístralo aquí: baja del fondo y de lo que te queda en el mes." /> : movMes.map((m) => (
-          <div key={m.id} className={fila(sel?.tipo === "negocioMov" && sel.id === m.id)} onClick={() => onSel("negocioMov", m.id)}>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 14, fontWeight: 500 }}>{m.tipo === "sueldo" ? "Tu sueldo" : m.descripcion || "Uso de fondo"}</div>
-              <div style={{ fontSize: 12, color: c.muted }}>{fechaCL(m.fecha)} · {neg.nombreDe(m.fondo_id)}{m.tipo === "sueldo" ? " → tu plata libre" : ""}</div>
-            </div>
-            <div style={{ fontWeight: 700, color: m.tipo === "sueldo" ? c.accent : c.red, whiteSpace: "nowrap" }}>{m.tipo === "sueldo" ? "" : "−"}{fmt(m.monto)}</div>
-          </div>
-        ))}
-      </section>
     </div>
   );
 }
@@ -2718,11 +2759,11 @@ function Inventario({ c, inv }) {
   );
 }
 
-function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
+function RepartoModal({ c, fondos, sugeridos, conNegocio, base: base0, desde: desde0, onGuardar }) {
   const [filas, setFilas] = useState(() =>
     fondos.length
       ? fondos.map((f) => ({ id: f.id, nombre: f.nombre, porcentaje: String(f.porcentaje), personal: f.personal, recibe_costo: f.recibe_costo, usado: f.usado }))
-      : FONDOS_SUGERIDOS.map((f) => ({ ...f, porcentaje: String(f.porcentaje) }))
+      : sugeridos.map((f) => ({ ...f, porcentaje: String(f.porcentaje) }))
   );
   const [base, setBase] = useState(base0);
   const desde = desde0 || "";
@@ -2753,7 +2794,8 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
 
   return (
     <form onSubmit={guardar} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <label className="lbl">Los porcentajes se sacan de
+      {conNegocio && (
+      <label className="lbl">En cada venta de Revive Lab, los % se sacan de
         <select value={base} onChange={(e) => setBase(e.target.value)}>
           <option value="total">La venta completa</option>
           <option value="costo_ganancia">Recuperar lo invertido + repartir la ganancia</option>
@@ -2764,6 +2806,7 @@ function RepartoModal({ c, fondos, base: base0, desde: desde0, onGuardar }) {
           : base === "costo_ganancia" ? "Lo que te costó el producto vuelve entero al fondo que marques; los % se aplican a la ganancia."
           : "Se reparte solo lo que ganas; lo que costó el producto queda fuera del reparto."}</span>
       </label>
+      )}
 
       {filas.map((f, i) => (
         <div key={f.id || "n" + i} style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 12, borderTop: `1px solid ${c.line}` }}>
