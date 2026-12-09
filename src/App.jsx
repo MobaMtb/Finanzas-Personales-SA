@@ -659,7 +659,7 @@ button.stat:hover .stat-v{text-decoration:underline;text-decoration-thickness:1p
 .topbar{display:none}
 .solo-angosto{display:none}
 @media (max-width:1199px){.shell{grid-template-columns:232px minmax(0,1fr)}.rightpanel{display:none}.solo-angosto{display:inline-flex}}
-@media (max-width:899px){.shell{grid-template-columns:minmax(0,1fr)}.sidebar{display:none}.topbar{display:flex}.main{padding:16px 16px calc(28px + env(safe-area-inset-bottom)) !important}.two-col{grid-template-columns:1fr !important}}
+@media (max-width:899px){.shell{grid-template-columns:minmax(0,1fr)}.sidebar{display:none}.topbar{display:flex}.main{padding:16px 16px calc(96px + env(safe-area-inset-bottom)) !important}.two-col{grid-template-columns:1fr !important}}
 @media (max-width:560px){.cifras.n4{--n:2}}
 @media (max-width:420px){.cifras>*{padding:14px 12px}.stat-v{font-size:17px}}
 @media (min-width:1200px){.drawer{display:none !important}}
@@ -1233,7 +1233,7 @@ function Finanzas({ user }) {
         </aside>
 
         {/* ── Contenido ── */}
-        <main className="main" style={{ padding: "26px 30px", minWidth: 0 }}>
+        <main className="main" style={{ padding: "26px 30px 96px", minWidth: 0 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12, marginBottom: 22 }}>
             <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0, letterSpacing: "-.01em" }}>{tab === "resumen" ? "Hola, " + ((perfil?.nombre || "").split(" ")[0] || "tú") : tituloTab}</h1>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
