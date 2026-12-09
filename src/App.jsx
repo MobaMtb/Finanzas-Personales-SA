@@ -18,6 +18,9 @@ import {
   Loader2, Copy, ShoppingBag, Search, Download, Smartphone, Repeat, Tags, Minus, Store, Link2, Briefcase, PiggyBank, Package, Scale, Undo2, Star, ShieldCheck, CalendarClock, Trophy, BadgeDollarSign,
 } from "lucide-react";
 
+// Versión visible en el menú del perfil (para saber si el celular ya tiene la última)
+const APP_VERSION = "9 dic 2026 · Fondos";
+
 // ───────────────────────── Supabase ─────────────────────────
 // La anon key es pública por diseño (los datos los protege el RLS de Supabase).
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || "https://rosyujphrgnqbtzezkct.supabase.co";
@@ -1597,6 +1600,7 @@ function Panel({ c, perfil, user, sel, item, ctx, extras, acciones, instalable, 
               <Icon size={15} /> {t}
             </button>
           ))}
+          <div style={{ fontSize: 11, color: c.muted, padding: "8px 12px 4px" }}>Versión: {APP_VERSION}</div>
         </div>
       )}
 
